@@ -733,6 +733,9 @@ async function discoverFromSwagger(origin, docsUrl) {
   const specCandidates = [];
   if (docsUrl) {
     const trimmed = docsUrl.replace(/\/+$/, "");
+    if (/\/docs$/i.test(trimmed)) {
+      specCandidates.push(trimmed.replace(/\/docs$/i, "/openapi.json"));
+    }
     specCandidates.push(
       `${trimmed}/swagger-ui-init.js`,
       `${trimmed}-json`,
@@ -766,8 +769,10 @@ async function discoverFromSwagger(origin, docsUrl) {
       const snippet = idx >= 0 ? body.slice(idx, idx + 900) : "";
       const qParam = snippet.match(/"in"\s*:\s*"query"[\s\S]{0,120}"name"\s*:\s*"([^"]+)"/i);
       const hParam = snippet.match(/"in"\s*:\s*"header"[\s\S]{0,120}"name"\s*:\s*"([^"]+)"/i);
+      const rootSec = body.match(/"type"\s*:\s*"apiKey"[\s\S]{0,120}"in"\s*:\s*"header"[\s\S]{0,120}"name"\s*:\s*"([^"]+)"/i);
       if (qParam) authHeader = `QUERY:${qParam[1]}`;
       else if (hParam) authHeader = hParam[1];
+      else if (rootSec) authHeader = rootSec[1];
       return { url: `${origin}${chosen}`, authHeader };
     } catch {
     }
@@ -1019,6 +1024,14 @@ async function fetchSupplierJson(source, docsUrl) {
     addUrl("https://api.prodseller.com/v1/products");
   } else if (source.base_url.includes("canboso.com") || /^tgb_/i.test(source.api_key)) {
     addUrl(`${origin || "https://canboso.com"}/api/v2/telegram-buyer/products`);
+  } else if (/^gord_/i.test(source.api_key) || docsUrl && /\/api\/v2\b/i.test(docsUrl) || /\/api\/v2\b/i.test(source.base_url)) {
+    if (origin) addUrl(`${origin}/api/v2/products`);
+  }
+  if (/[•*]{3,}/.test(source.api_key || "")) {
+    return {
+      ok: false,
+      error: "API Key \u1000 \u1021\u1005\u1000\u103A (\u2022\u2022\u2022\u2022) \u1014\u1032\u1037 \u1016\u102F\u1036\u1038\u1011\u102C\u1038\u1010\u1032\u1037 Key \u1016\u103C\u1005\u103A\u1014\u1031\u1015\u102B\u1010\u101A\u103A \u2014 Supplier Bot \u1011\u1032\u1019\u103E\u102C Reissue API key \u1014\u103E\u102D\u1015\u103A\u1015\u103C\u102E\u1038 Key \u1021\u1015\u103C\u100A\u1037\u103A\u1021\u1005\u102F\u1036 \u1015\u103C\u1014\u103A\u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B"
+    };
   }
   const authHint = source.auth_header || "AUTO";
   let lastErr = "fetch_failed";
