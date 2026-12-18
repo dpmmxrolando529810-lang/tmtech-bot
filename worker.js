@@ -934,7 +934,7 @@ async function syncSupplierSource(env, source, docsUrl) {
       existingNameMap.delete(prev.name.trim().toLowerCase());
     }
     const isActive = prev?.active === -1 ? -1 : stock > 0 && rawPrice > 0 ? 1 : 0;
-    const finalDesc = prev?.description && /[\u1000-\u109F]/.test(prev.description) ? prev.description : description;
+    const finalDesc = description;
     if (!prev) {
       stmts.push(
         env.DB.prepare(
@@ -1112,31 +1112,6 @@ async function recategorizeAllProducts(env) {
     await env.DB.batch(stmts.slice(i, i + 50));
   }
   return stmts.length;
-}
-async function translateDescriptionToBurmese(env, productId, rawDesc) {
-  const clean = rawDesc.trim();
-  if (!clean) return "";
-  if (/[\u1000-\u109F]/.test(clean)) return clean;
-  if (!env.AI) return clean;
-  try {
-    const res = await env.AI.run("@cf/meta/llama-3.1-8b-instruct-fast", {
-      messages: [
-        {
-          role: "system",
-          content: "Translate this digital product description into natural, clear, concise Burmese (Myanmar) for a Myanmar Telegram shop. Keep product names, URLs, numbers, durations, and login format terms (email, password, 2FA, link, QR code) accurate. Use clean bullet points. Output ONLY the Burmese translation with no extra intro or explanation."
-        },
-        { role: "user", content: clean.slice(0, 900) }
-      ],
-      max_tokens: 420
-    });
-    const translated = (res?.response || "").trim();
-    if (translated && /[\u1000-\u109F]/.test(translated)) {
-      await env.DB.prepare("UPDATE bot_products SET description = ?, updated_at = ? WHERE id = ?").bind(translated, nowSec(), productId).run();
-      return translated;
-    }
-  } catch {
-  }
-  return clean;
 }
 
 // src/db.ts
@@ -1464,9 +1439,7 @@ async function showProductDetail(env, chatId, productId, editMsgId) {
   const resolvedWarranty = extracted || (p.warranty && p.warranty !== "24H Warranty" && p.warranty !== "No Warranty" ? p.warranty : "");
   const warrantyLine = resolvedWarranty ? `
 Warranty: ${escHtml(resolvedWarranty)}` : "";
-  const rawCleanDesc = cleanDescriptionForDisplay(p.description || "", Boolean(resolvedWarranty));
-  const cleanDesc = rawCleanDesc ? await translateDescriptionToBurmese(env, p.id, rawCleanDesc) : "";
-  if (cleanDesc && cleanDesc !== p.description) p.description = cleanDesc;
+  const cleanDesc = cleanDescriptionForDisplay(p.description || "", Boolean(resolvedWarranty));
   const headerPart = `<b>${escHtml(p.name)}</b>
 Price: <b>${fmtMmk(p.price)}</b>
 Stock: <b>${p.stock}</b>` + warrantyLine;
