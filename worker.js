@@ -1308,6 +1308,14 @@ function isAdmin(env, userId) {
 function isAdminOffline(settings) {
   return settings.admin_online === "0";
 }
+function isKpayEnabled(settings) {
+  if (settings.kpay_enabled !== void 0) return settings.kpay_enabled !== "0";
+  return !isAdminOffline(settings);
+}
+function isMmqrEnabled(settings) {
+  if (settings.mmqr_enabled !== void 0) return settings.mmqr_enabled !== "0";
+  return isAdminOffline(settings);
+}
 function getOfflineNotice(settings) {
   const custom = (settings.offline_note || "").trim();
   return custom || "\u1019\u1014\u1000\u103A Admin Online \u1016\u103C\u1005\u103A\u1001\u103B\u102D\u1014\u103A \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038\u1015\u102D\u102F\u1037\u1006\u1031\u102C\u1004\u103A\u1015\u1031\u1038\u1015\u102B\u1019\u101A\u103A \u1040\u101A\u103A\u101A\u1030\u1021\u102C\u1038\u1015\u1031\u1038\u1019\u103E\u102F\u1021\u1010\u103D\u1000\u103A \u1000\u103B\u1031\u1038\u1007\u1030\u1038\u1010\u1004\u103A\u1015\u102B\u1010\u101A\u103A";
@@ -1526,11 +1534,26 @@ Quantity: ${qty}
 Wallet: ${fmtMmk(user.balance)}
 
 \u1004\u103D\u1031\u1001\u103B\u1031\u1014\u100A\u103A\u1038 \u101B\u103D\u1031\u1038\u1001\u103B\u101A\u103A\u1015\u102B`;
+  const settings = await getSettings(env);
+  const mmqrOn = isMmqrEnabled(settings);
+  const kpayOn = isKpayEnabled(settings);
+  const directRow = [];
+  if (mmqrOn) {
+    directRow.push({
+      text: "MMQR",
+      callback_data: `buy:go:${p.id}:${qty}:mmqr:${appliedCode}`,
+      style: "primary"
+    });
+  }
+  if (kpayOn) {
+    directRow.push({
+      text: "KBZPay",
+      callback_data: `buy:go:${p.id}:${qty}:kpay:${appliedCode}`,
+      style: "primary"
+    });
+  }
   const payRows = [
-    [
-      { text: "MMQR", callback_data: `buy:go:${p.id}:${qty}:mmqr:${appliedCode}`, style: "primary" },
-      { text: "KBZPay", callback_data: `buy:go:${p.id}:${qty}:kpay:${appliedCode}`, style: "primary" }
-    ],
+    directRow,
     [
       {
         text: `Pay From Balance (${fmtMmk(user.balance)})`,
@@ -1546,6 +1569,17 @@ Wallet: ${fmtMmk(user.balance)}
   else await sendMessage(env, user.telegram_id, text, kb);
 }
 async function createOrderAndCheckout(env, user, productId, qty, method, couponCode) {
+  if (method === "kpay" || method === "mmqr") {
+    const paySettings = await getSettings(env);
+    if (method === "kpay" && !isKpayEnabled(paySettings)) {
+      await sendMessage(env, user.telegram_id, "KBZPay \u1004\u103D\u1031\u1001\u103B\u1031\u1019\u103E\u102F \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u101E\u100A\u103A\u104B \u1010\u1001\u103C\u102C\u1038\u1004\u103D\u1031\u1001\u103B\u1031\u1014\u100A\u103A\u1038 \u101B\u103D\u1031\u1038\u1001\u103B\u101A\u103A\u1015\u1031\u1038\u1015\u102B\u104B");
+      return;
+    }
+    if (method === "mmqr" && !isMmqrEnabled(paySettings)) {
+      await sendMessage(env, user.telegram_id, "MMQR \u1004\u103D\u1031\u1001\u103B\u1031\u1019\u103E\u102F \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u101E\u100A\u103A\u104B \u1010\u1001\u103C\u102C\u1038\u1004\u103D\u1031\u1001\u103B\u1031\u1014\u100A\u103A\u1038 \u101B\u103D\u1031\u1038\u1001\u103B\u101A\u103A\u1015\u1031\u1038\u1015\u102B\u104B");
+      return;
+    }
+  }
   const p = await env.DB.prepare("SELECT * FROM bot_products WHERE id = ? AND active = 1").bind(productId).first();
   if (!p || p.stock < qty) {
     await sendMessage(env, user.telegram_id, "Stock \u1019\u101C\u102F\u1036\u101C\u1031\u102C\u1000\u103A\u1010\u1031\u102C\u1037\u1015\u102B\u104B");
@@ -1776,18 +1810,21 @@ Reason: ${escHtml(o.reject_reason)}`;
   else await sendMessage(env, chatId, text, kb);
 }
 async function showWalletHome(env, user, editMsgId) {
+  const settings = await getSettings(env);
+  const mmqrOn = isMmqrEnabled(settings);
+  const kpayOn = isKpayEnabled(settings);
+  const topupRow = [];
+  if (mmqrOn) topupRow.push({ text: "Top Up (MMQR)", callback_data: "wallet:topup:mmqr", style: "success" });
+  if (kpayOn) topupRow.push({ text: "Top Up (KBZPay)", callback_data: "wallet:topup:kpay", style: "primary" });
   const text = `<b>Wallet</b>
 ID: <code>${user.telegram_id}</code>
-Balance: <b>${fmtMmk(user.balance)}</b>`;
-  const kb = {
-    inline_keyboard: [
-      [
-        { text: "Top Up (MMQR)", callback_data: "wallet:topup:mmqr", style: "success" },
-        { text: "Top Up (KBZPay)", callback_data: "wallet:topup:kpay", style: "primary" }
-      ],
-      [{ text: "Home", callback_data: "home:menu", style: "primary" }]
-    ]
-  };
+Balance: <b>${fmtMmk(user.balance)}</b>` + (!topupRow.length ? `
+
+<i>\u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A\u1005\u1014\u1005\u103A \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u101E\u100A\u103A\u104B</i>` : "");
+  const rows = [];
+  if (topupRow.length) rows.push(topupRow);
+  rows.push([{ text: "Home", callback_data: "home:menu", style: "primary" }]);
+  const kb = { inline_keyboard: rows };
   if (editMsgId) await editMessageText(env, user.telegram_id, editMsgId, text, kb);
   else await sendMessage(env, user.telegram_id, text, kb);
 }
@@ -1918,6 +1955,14 @@ async function handleCustomerCallback(env, cb, user, settings) {
   }
   if (data.startsWith("wallet:topup:")) {
     const method = data.split(":")[2];
+    if (method === "kpay" && !isKpayEnabled(settings)) {
+      await sendMessage(env, user.telegram_id, "KBZPay \u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A\u1019\u103E\u102F \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u101E\u100A\u103A\u104B");
+      return true;
+    }
+    if (method === "mmqr" && !isMmqrEnabled(settings)) {
+      await sendMessage(env, user.telegram_id, "MMQR \u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A\u1019\u103E\u102F \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u101E\u100A\u103A\u104B");
+      return true;
+    }
     await setUserState(env, user.telegram_id, { action: "await_topup_amount", method });
     await sendMessage(
       env,
@@ -1985,6 +2030,14 @@ async function handleCustomerCallback(env, cb, user, settings) {
   return false;
 }
 async function sendTopupPaymentScreen(env, user, method, amount, settings) {
+  if (method === "kpay" && !isKpayEnabled(settings)) {
+    await sendMessage(env, user.telegram_id, "KBZPay \u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A\u1019\u103E\u102F \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u101E\u100A\u103A\u104B");
+    return;
+  }
+  if (method === "mmqr" && !isMmqrEnabled(settings)) {
+    await sendMessage(env, user.telegram_id, "MMQR \u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A\u1019\u103E\u102F \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u101E\u100A\u103A\u104B");
+    return;
+  }
   if (amount < 1e3) {
     await sendMessage(env, user.telegram_id, "\u1021\u1014\u100A\u103A\u1038\u1006\u102F\u1036\u1038 1,000 MMK \u1016\u103C\u100A\u1037\u103A\u101B\u1015\u102B\u1019\u100A\u103A\u104B");
     return;
@@ -2198,10 +2251,12 @@ async function showAdminHome(env, chatId, editMsgId) {
   const po = pendingOrders?.cnt ?? 0;
   const pt = pendingTopups?.cnt ?? 0;
   const isOnline = settings.admin_online !== "0";
+  const kpayOn = settings.kpay_enabled !== void 0 ? settings.kpay_enabled !== "0" : isOnline;
+  const mmqrOn = settings.mmqr_enabled !== void 0 ? settings.mmqr_enabled !== "0" : !isOnline;
   const text = `<b>Admin Panel</b>
-Status: <b>${isOnline ? "\u{1F7E2} Online" : "\u{1F319} Offline (Queue Mode)"}</b>
-Pending Orders: <b>${po}</b>
-Pending Top-Ups: <b>${pt}</b>`;
+Status: <b>${isOnline ? "\u{1F7E2} Online" : "\u{1F319} Offline"}</b>
+KBZPay: <b>${kpayOn ? "ON" : "OFF"}</b> \xB7 MMQR: <b>${mmqrOn ? "ON" : "OFF"}</b>
+Pending Orders: <b>${po}</b> \xB7 Top-Ups: <b>${pt}</b>`;
   const kb = {
     inline_keyboard: [
       [
@@ -2719,15 +2774,45 @@ Example: $1 = <b>${fmtMmk(calcMmkPrice(1, fx, prof))}</b>
     );
     return true;
   }
-  if (data === "adm:pay") {
+  if (data === "adm:pay" || data === "adm:tog:kpay" || data === "adm:tog:mmqr") {
+    let curSettings = settings;
+    const curOnline = curSettings.admin_online !== "0";
+    const curKpay = curSettings.kpay_enabled !== void 0 ? curSettings.kpay_enabled !== "0" : curOnline;
+    const curMmqr = curSettings.mmqr_enabled !== void 0 ? curSettings.mmqr_enabled !== "0" : !curOnline;
+    if (data === "adm:tog:kpay") {
+      const next = curKpay ? "0" : "1";
+      await setSetting(env, "kpay_enabled", next);
+      curSettings = { ...curSettings, kpay_enabled: next };
+    } else if (data === "adm:tog:mmqr") {
+      const next = curMmqr ? "0" : "1";
+      await setSetting(env, "mmqr_enabled", next);
+      curSettings = { ...curSettings, mmqr_enabled: next };
+    }
+    const kpayOn = curSettings.kpay_enabled !== void 0 ? curSettings.kpay_enabled !== "0" : curOnline;
+    const mmqrOn = curSettings.mmqr_enabled !== void 0 ? curSettings.mmqr_enabled !== "0" : !curOnline;
     const text = `<b>Payment Settings</b>
-KBZPay: ${escHtml(settings.kpay_name)} \xB7 <code>${escHtml(settings.kpay_phone)}</code>
-KPay QR: ${settings.kpay_qr_file_id ? "Set" : "Not set"}
 
-MMQR: ${escHtml(settings.mmqr_name)}
-MMQR Image: ${settings.mmqr_file_id ? "Set" : "Not set"}`;
+<b>KBZPay:</b> ${kpayOn ? "\u{1F7E2} ON" : "\u{1F534} OFF"}
+Name: ${escHtml(curSettings.kpay_name || "-")} \xB7 <code>${escHtml(curSettings.kpay_phone || "-")}</code>
+KPay QR: ${curSettings.kpay_qr_file_id ? "Set" : "Not set"}
+
+<b>MMQR:</b> ${mmqrOn ? "\u{1F7E2} ON" : "\u{1F534} OFF"}
+Name: ${escHtml(curSettings.mmqr_name || "-")}
+MMQR Image: ${curSettings.mmqr_file_id ? "Set" : "Not set"}`;
     await editMessageText(env, admin.telegram_id, msgId, text, {
       inline_keyboard: [
+        [
+          {
+            text: kpayOn ? "\u{1F7E2} KPay: ON" : "\u{1F534} KPay: OFF",
+            callback_data: "adm:tog:kpay",
+            style: kpayOn ? "success" : "danger"
+          },
+          {
+            text: mmqrOn ? "\u{1F7E2} MMQR: ON" : "\u{1F534} MMQR: OFF",
+            callback_data: "adm:tog:mmqr",
+            style: mmqrOn ? "success" : "danger"
+          }
+        ],
         [
           { text: "KPay Name", callback_data: "adm:set:kpay_name" },
           { text: "KPay Phone", callback_data: "adm:set:kpay_phone" }
@@ -2773,8 +2858,12 @@ AI Help: ${aiOn ? "ON" : "OFF"}`;
     return true;
   }
   if (data === "adm:tog:online") {
-    const next = settings.admin_online === "0" ? "1" : "0";
-    await setSetting(env, "admin_online", next);
+    const nextOnline = settings.admin_online === "0";
+    await Promise.all([
+      setSetting(env, "admin_online", nextOnline ? "1" : "0"),
+      setSetting(env, "kpay_enabled", nextOnline ? "1" : "0"),
+      setSetting(env, "mmqr_enabled", nextOnline ? "0" : "1")
+    ]);
     await showAdminHome(env, admin.telegram_id, msgId);
     return true;
   }
