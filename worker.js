@@ -676,7 +676,7 @@ function isLikelySupplierForward(msg) {
   if (!isForwardedMessage(msg)) return false;
   const text = extractAllTextWithLinks(msg);
   if (text.length < 12) return false;
-  if (/\b(psk_|tgb_)[A-Za-z0-9_\-]{8,}/i.test(text)) return true;
+  if (/\b(psk_|tgb_|gord_|zetocnik_|tox_shop_)[A-Za-z0-9_\-•*]{6,}/i.test(text)) return true;
   const hasApiWord = /\b(api[\s_-]?key|api[\s_-]?link|api[\s_-]?token|api[\s_-]?url|swagger|openapi|bearer|x-api-key|endpoint)\b/i.test(text);
   const hasUrlOrPath = /https?:\/\/[^\s]+|GET\s+\/[a-z0-9_/-]+/i.test(text);
   return hasApiWord && hasUrlOrPath;
@@ -699,13 +699,13 @@ function extractProductsPathFromText(text) {
   return pathMatch ? pathMatch[1] : null;
 }
 function extractApiKeyFromText(text, urls) {
-  const known = text.match(/\b((?:psk|tgb|sk|pk|ak|api|key|tok)_[A-Za-z0-9_\-]{10,200})\b/i);
+  const known = text.match(/\b((?:psk|tgb|gord|zetocnik|tox_shop|sk|pk|ak|api|key|tok)_[A-Za-z0-9_\-•*]{8,200})/i);
   if (known) return known[1];
   let stripped = text;
   for (const u of urls) stripped = stripped.split(u).join(" ");
   stripped = stripped.replace(/\b(?:GET|POST|PUT|DELETE)\s+\/[A-Za-z0-9_\-./]+/gi, " ");
   const labeled = stripped.match(
-    /(?:your\s+)?(?:api[\s_-]?key|api[\s_-]?token|access[\s_-]?token|auth[\s_-]?token|secret[\s_-]?key|bearer|token|key)\s*(?:is)?\s*[:=\n]+\s*["'`]?([A-Za-z0-9_\-.:]{12,240})["'`]?/i
+    /(?:your\s+)?(?:api[\s_-]?key|api[\s_-]?token|access[\s_-]?token|auth[\s_-]?token|secret[\s_-]?key|bearer|token|key)\s*(?:is)?\s*[:=\n]+\s*["'`]?([A-Za-z0-9_\-.:•*]{10,240})["'`]?/i
   );
   if (labeled && !/^(https?|true|false|null|none|your|tap|copy|full|list)$/i.test(labeled[1])) {
     return labeled[1];
@@ -804,9 +804,20 @@ function parseSupplierInput(raw, forwardName = "") {
     try {
       const u = new URL(primaryUrl);
       if (isDocsOrSocialUrl(primaryUrl)) {
-        finalUrl = relPath ? `${u.origin}${relPath}` : `${u.origin}/api/v1/products`;
+        const verDocs = u.pathname.match(/^(\/api\/v\d+)\/(?:docs|swagger|redoc)/i);
+        if (u.hostname.includes("toolorax.shop") || /^tox_shop_/i.test(apiKey)) {
+          finalUrl = `${u.origin}/shop-api/v1/products`;
+          authHeader = "Bearer";
+        } else if (verDocs) {
+          finalUrl = `${u.origin}${verDocs[1]}/products`;
+        } else {
+          finalUrl = relPath ? `${u.origin}${relPath}` : `${u.origin}/api/v1/products`;
+        }
       } else if ((u.pathname === "/" || !u.pathname) && relPath) {
         finalUrl = `${u.origin}${relPath}`;
+      }
+      if (/^(?:gord|zetocnik)_/i.test(apiKey) || u.hostname.includes("bot-production-7e1c.up.railway.app")) {
+        if (authHeader === "AUTO") authHeader = "x-api-key";
       }
       if (u.hostname.includes("prodseller.com")) {
         if (u.pathname === "/" || !u.pathname) finalUrl = `${u.origin}/v1/products`;
@@ -1166,8 +1177,8 @@ async function fetchSupplierJson(source, docsUrl) {
     addUrl(`${origin || "https://canboso.com"}/api/v2/telegram-buyer/products`);
   } else if (source.base_url.includes("toolorax.shop") || /^tox_shop_/i.test(source.api_key)) {
     addUrl(`${origin || "https://toolorax.shop"}/shop-api/v1/products`);
-  } else if (/^gord_/i.test(source.api_key) || docsUrl && /\/api\/v2\b/i.test(docsUrl) || /\/api\/v2\b/i.test(source.base_url)) {
-    if (origin) addUrl(`${origin}/api/v2/products`);
+  } else if (/^(?:gord|zetocnik)_/i.test(source.api_key) || source.base_url.includes("bot-production-7e1c.up.railway.app") || docsUrl && /\/api\/v2\b/i.test(docsUrl) || /\/api\/v2\b/i.test(source.base_url)) {
+    if (origin) urlsToTry.unshift(`${origin}/api/v2/products`);
   }
   if (/[•*]{3,}/.test(source.api_key || "")) {
     return {
@@ -7891,6 +7902,19 @@ async function connectSupplierFromMessage(env, adminId, msg, clearState = false)
       );
     }
     return false;
+  }
+  if (/[•*]{3,}/.test(parsed.apiKey || "")) {
+    if (clearState) await setUserState(env, adminId, null);
+    await sendMessage(
+      env,
+      adminId,
+      `\u26A0\uFE0F <b>Masked API Key \u1016\u103C\u1005\u103A\u1014\u1031\u1015\u102B\u1010\u101A\u103A (${escHtml(parsed.name)})</b>
+<code>${escHtml(parsed.apiKey)}</code>
+
+\u1021\u1005\u1000\u103A (\u2022\u2022\u2022\u2022) \u1014\u1032\u1037 \u1016\u102F\u1036\u1038\u1011\u102C\u1038\u1010\u1032\u1037 Key \u1014\u1032\u1037 \u1001\u103B\u102D\u1010\u103A\u101C\u102D\u102F\u1037\u1019\u101B\u1015\u102B\u1018\u1030\u1038\u104B Supplier Bot \u1011\u1032\u1019\u103E\u102C <b>Reissue / Create API Key</b> \u1014\u103E\u102D\u1015\u103A\u1015\u103C\u102E\u1038 Key \u1021\u1015\u103C\u100A\u1037\u103A\u1021\u1005\u102F\u1036\u1015\u1031\u102B\u103A\u1010\u1032\u1037\u1005\u102C\u1000\u102D\u102F \u1011\u1015\u103A Forward \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u104B`,
+      { inline_keyboard: [[{ text: "Supplier APIs", callback_data: "adm:sources", style: "primary" }]] }
+    );
+    return true;
   }
   const settings = await getSettings(env);
   const fx = Number(settings.fx_rate || 5400);
