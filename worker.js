@@ -1305,6 +1305,13 @@ function isAdmin(env, userId) {
   const adminIds = (env.ADMIN_TELEGRAM_ID || "").split(",").map((s) => s.trim()).filter(Boolean);
   return adminIds.includes(String(userId));
 }
+function isAdminOffline(settings) {
+  return settings.admin_online === "0";
+}
+function getOfflineNotice(settings) {
+  const custom = (settings.offline_note || "").trim();
+  return custom || "\u1019\u1014\u1000\u103A Admin Online \u1016\u103C\u1005\u103A\u1001\u103B\u102D\u1014\u103A \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038\u1015\u102D\u102F\u1037\u1006\u1031\u102C\u1004\u103A\u1015\u1031\u1038\u1015\u102B\u1019\u101A\u103A \u1040\u101A\u103A\u101A\u1030\u1021\u102C\u1038\u1015\u1031\u1038\u1019\u103E\u102F\u1021\u1010\u103D\u1000\u103A \u1000\u103B\u1031\u1038\u1007\u1030\u1038\u1010\u1004\u103A\u1015\u102B\u1010\u101A\u103A";
+}
 function mainMenuKeyboard(_admin) {
   const rows = [
     [
@@ -1341,12 +1348,15 @@ async function showMainMenu(env, user, settings, editMsgId) {
   if (user.state) await setUserState(env, user.telegram_id, null);
   const storeName = settings.store_name || "TM-Tech Store";
   const uname = user.username ? `@${escHtml(user.username)}` : escHtml(user.first_name || "Customer");
+  const offlineBanner = isAdminOffline(settings) ? `
+
+\u{1F319} <i>${escHtml(getOfflineNotice(settings))}</i>` : "";
   const text = `<b>${escHtml(storeName)}</b>
 <i>Premium Digital Accounts &amp; Subscriptions</i>
 
 Account: ${uname}
 ID: <code>${user.telegram_id}</code>
-Balance: <b>${fmtMmk(user.balance)}</b>
+Balance: <b>${fmtMmk(user.balance)}</b>` + offlineBanner + `
 
 \u1021\u1031\u102C\u1000\u103A\u1015\u102B \u1001\u101C\u102F\u1010\u103A\u1019\u103B\u102C\u1038\u1019\u103E \u101B\u103D\u1031\u1038\u1001\u103B\u101A\u103A\u1021\u101E\u102F\u1036\u1038\u1015\u103C\u102F\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u101E\u100A\u103A`;
   const kb = mainMenuKeyboard(isAdmin(env, user.telegram_id));
@@ -1596,15 +1606,16 @@ async function createOrderAndCheckout(env, user, productId, qty, method, couponC
       now
     ).run();
     const orderId2 = Number(res2.meta?.last_row_id);
+    const settings2 = await getSettings(env);
+    const deliveryTail = isAdminOffline(settings2) ? escHtml(getOfflineNotice(settings2)) : `Admin \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038\u1015\u102D\u102F\u1037\u1006\u1031\u102C\u1004\u103A\u1015\u1031\u1038\u1015\u102B\u1019\u101A\u103A \u1040\u101A\u103A\u101A\u1030\u1021\u102C\u1038\u1015\u1031\u1038\u1019\u103E\u102F\u1021\u1010\u103D\u1000\u103A \u1000\u103B\u1031\u1038\u1007\u1030\u1038\u1010\u1004\u103A\u1015\u102B\u1010\u101A\u103A`;
     await sendMessage(
       env,
       user.telegram_id,
-      `<b>Order Confirmed (Wallet)</b>
+      `<b>\u2705 \u1004\u103D\u1031\u1015\u1031\u1038\u1001\u103B\u1031\u1019\u103E\u102F \u1021\u1031\u102C\u1004\u103A\u1019\u103C\u1004\u103A\u1015\u102B\u1015\u103C\u102E (Order Confirmed)</b> \u2014 ${deliveryTail}
+
 Order: <code>${orderNo}</code>
 Product: ${escHtml(p.name)} x${qty}
-Paid: <b>${fmtMmk(total)}</b>
-
-Admin \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 \u1015\u1005\u1039\u1005\u100A\u103A\u1038\u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A\u104B`,
+Paid: <b>${fmtMmk(total)}</b>`,
       { inline_keyboard: [[{ text: "My Orders", callback_data: "orders:list:0" }]] }
     );
     await notifyAdminNewOrder(env, orderId2);
@@ -1747,6 +1758,13 @@ ${escHtml(prod.usage_guide)}`;
     text += `
 
 Reason: ${escHtml(o.reject_reason)}`;
+  } else if (o.status === "pending_review" || o.status === "approved") {
+    const settings = await getSettings(env);
+    text += isAdminOffline(settings) ? `
+
+\u{1F319} ${escHtml(getOfflineNotice(settings))}` : `
+
+\u23F3 Admin Online \u1016\u103C\u1005\u103A\u1001\u103B\u102D\u1014\u103A \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038 \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A\u104B`;
   }
   const kb = {
     inline_keyboard: [
@@ -2038,12 +2056,13 @@ async function handleCustomerStateMessage(env, msg, user, state, settings) {
       "UPDATE bot_orders SET slip_file_id = COALESCE(?, slip_file_id), txn_ref = ?, status = 'pending_review', updated_at = ? WHERE id = ? AND telegram_id = ?"
     ).bind(slipFileId ?? null, txnRef, nowSec(), state.orderId, user.telegram_id).run();
     await setUserState(env, user.telegram_id, null);
+    const orderTail = isAdminOffline(settings) ? escHtml(getOfflineNotice(settings)) : `Admin \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038\u1015\u102D\u102F\u1037\u1006\u1031\u102C\u1004\u103A\u1015\u1031\u1038\u1015\u102B\u1019\u101A\u103A \u1040\u101A\u103A\u101A\u1030\u1021\u102C\u1038\u1015\u1031\u1038\u1019\u103E\u102F\u1021\u1010\u103D\u1000\u103A \u1000\u103B\u1031\u1038\u1007\u1030\u1038\u1010\u1004\u103A\u1015\u102B\u1010\u101A\u103A`;
     await sendMessage(
       env,
       user.telegram_id,
-      `<b>Slip Received</b>
-Ref: <code>${escHtml(txnRef)}</code>
-Admin \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 \u1015\u1005\u1039\u1005\u100A\u103A\u1038\u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A\u104B`,
+      `<b>\u2705 \u1004\u103D\u1031\u1015\u1031\u1038\u1001\u103B\u1031\u1019\u103E\u102F \u1021\u1031\u102C\u1004\u103A\u1019\u103C\u1004\u103A\u1015\u102B\u1015\u103C\u102E (Order Confirmed)</b> \u2014 ${orderTail}
+
+Ref: <code>${escHtml(txnRef)}</code>`,
       { inline_keyboard: [[{ text: "My Orders", callback_data: "orders:list:0" }]] }
     );
     await notifyAdminNewOrder(env, state.orderId);
@@ -2094,13 +2113,15 @@ Admin \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 \u1015\u1005\
     ).run();
     const topupId = Number(res.meta?.last_row_id);
     await setUserState(env, user.telegram_id, null);
+    const topupNote = isAdminOffline(settings) ? `\u{1F319} ${escHtml(getOfflineNotice(settings))}` : `Admin Online \u1016\u103C\u1005\u103A\u1001\u103B\u102D\u1014\u103A \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 Wallet \u1011\u1032 \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038 \u1011\u100A\u1037\u103A\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A\u104B`;
     await sendMessage(
       env,
       user.telegram_id,
-      `<b>Top-Up Submitted</b>
+      `<b>\u2705 Top-Up \u1015\u103C\u1031\u1005\u102C \u101C\u1000\u103A\u1001\u1036\u101B\u101B\u103E\u102D\u1015\u102B\u1015\u103C\u102E</b>
 ID: <code>${topupNo}</code>
 Amount: <b>${fmtMmk(state.amount)}</b>
-Admin \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 Wallet \u1011\u1032 \u1011\u100A\u1037\u103A\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A\u104B`
+
+${topupNote}`
     );
     const adminId = (env.ADMIN_TELEGRAM_ID || "").split(",")[0]?.trim();
     if (adminId) {
@@ -2155,7 +2176,10 @@ ${escHtml(text)}` : ""}
         ).bind(user.telegram_id, sent.messageId, nowSec()).run();
       }
     }
-    await sendMessage(env, user.telegram_id, "Admin \u1006\u102E \u1015\u102D\u102F\u1037\u1015\u103C\u102E\u1038\u1015\u102B\u1015\u103C\u102E\u104B", {
+    const supNote = isAdminOffline(settings) ? `Admin \u1006\u102E \u1015\u102D\u102F\u1037\u1015\u103C\u102E\u1038\u1015\u102B\u1015\u103C\u102E\u104B
+
+\u{1F319} ${escHtml(getOfflineNotice(settings))}` : `Admin \u1006\u102E \u1015\u102D\u102F\u1037\u1015\u103C\u102E\u1038\u1015\u102B\u1015\u103C\u102E\u104B Admin Online \u1016\u103C\u1005\u103A\u1001\u103B\u102D\u1014\u103A \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038 \u1015\u103C\u1014\u103A\u1016\u103C\u1031\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A\u104B`;
+    await sendMessage(env, user.telegram_id, supNote, {
       inline_keyboard: [[{ text: "Home", callback_data: "home:menu", style: "primary" }]]
     });
     return true;
@@ -2165,18 +2189,28 @@ ${escHtml(text)}` : ""}
 
 // src/admin.ts
 async function showAdminHome(env, chatId, editMsgId) {
-  const [pendingOrders, pendingTopups] = await Promise.all([
+  const [pendingOrders, pendingTopups, settings] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM bot_orders WHERE status = 'pending_review'").first(),
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM bot_topups WHERE status = 'pending_review'").first(),
+    getSettings(env),
     setUserState(env, chatId, null)
   ]);
   const po = pendingOrders?.cnt ?? 0;
   const pt = pendingTopups?.cnt ?? 0;
+  const isOnline = settings.admin_online !== "0";
   const text = `<b>Admin Panel</b>
+Status: <b>${isOnline ? "\u{1F7E2} Online" : "\u{1F319} Offline (Queue Mode)"}</b>
 Pending Orders: <b>${po}</b>
 Pending Top-Ups: <b>${pt}</b>`;
   const kb = {
     inline_keyboard: [
+      [
+        {
+          text: isOnline ? "\u{1F7E2} Admin: Online (\u1015\u102D\u1010\u103A\u101B\u1014\u103A\u1014\u103E\u102D\u1015\u103A)" : "\u{1F319} Admin: Offline (\u1016\u103D\u1004\u1037\u103A\u101B\u1014\u103A\u1014\u103E\u102D\u1015\u103A)",
+          callback_data: "adm:tog:online",
+          style: isOnline ? "success" : "danger"
+        }
+      ],
       [
         { text: `Orders (${po})`, callback_data: "adm:orders", style: po > 0 ? "success" : "primary" },
         { text: "Stats", callback_data: "adm:stats", style: "primary" }
@@ -2710,9 +2744,13 @@ MMQR Image: ${settings.mmqr_file_id ? "Set" : "Not set"}`;
   }
   if (data === "adm:settings") {
     const aiOn = settings.ai_enabled !== "0";
+    const isOnline = settings.admin_online !== "0";
+    const offlineMsg = settings.offline_note || "\u1019\u1014\u1000\u103A Admin Online \u1016\u103C\u1005\u103A\u1001\u103B\u102D\u1014\u103A \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038\u1015\u102D\u102F\u1037\u1006\u1031\u102C\u1004\u103A\u1015\u1031\u1038\u1015\u102B\u1019\u101A\u103A \u1040\u101A\u103A\u101A\u1030\u1021\u102C\u1038\u1015\u1031\u1038\u1019\u103E\u102F\u1021\u1010\u103D\u1000\u103A \u1000\u103B\u1031\u1038\u1007\u1030\u1038\u1010\u1004\u103A\u1015\u102B\u1010\u101A\u103A";
     const text = `<b>Bot Settings</b>
 Store: ${escHtml(settings.store_name)}
 Admin: ${escHtml(settings.admin_username || "-")}
+Status: ${isOnline ? "\u{1F7E2} Online" : "\u{1F319} Offline"}
+Offline Note: <i>${escHtml(offlineMsg)}</i>
 Channel: ${escHtml(settings.force_channel || "OFF")}
 AI Help: ${aiOn ? "ON" : "OFF"}`;
     await editMessageText(env, admin.telegram_id, msgId, text, {
@@ -2722,12 +2760,22 @@ AI Help: ${aiOn ? "ON" : "OFF"}`;
           { text: "Admin @user", callback_data: "adm:set:admin_username" }
         ],
         [
-          { text: "Force Channel", callback_data: "adm:set:force_channel" },
+          { text: "Offline Note", callback_data: "adm:set:offline_note" },
+          { text: "Force Channel", callback_data: "adm:set:force_channel" }
+        ],
+        [
+          { text: isOnline ? "\u{1F7E2} Status: Online" : "\u{1F319} Status: Offline", callback_data: "adm:tog:online", style: isOnline ? "success" : "danger" },
           { text: aiOn ? "AI: ON" : "AI: OFF", callback_data: "adm:tog:ai" }
         ],
         [{ text: "Back", callback_data: "adm:home", style: "primary" }]
       ]
     });
+    return true;
+  }
+  if (data === "adm:tog:online") {
+    const next = settings.admin_online === "0" ? "1" : "0";
+    await setSetting(env, "admin_online", next);
+    await showAdminHome(env, admin.telegram_id, msgId);
     return true;
   }
   if (data === "adm:tog:ai") {
