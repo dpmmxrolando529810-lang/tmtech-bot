@@ -1,6 +1,3 @@
-// src/supplier_workflow.ts
-import { WorkflowEntrypoint } from "cloudflare:workers";
-
 // src/tg.ts
 var EFFECT_CELEBRATION = "5046509860389126442";
 function copyBtn(label, value, style = "primary") {
@@ -298,6 +295,149 @@ function parseSplitMethod(pm) {
   return { isSplit: false, baseMethod: "kpay", walletUsed: 0 };
 }
 
+// src/bank_sms.ts
+var ensuredBankSms = false;
+async function ensureBankSmsTable(env) {
+  if (ensuredBankSms) return;
+  try {
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS bot_bank_sms (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel TEXT NOT NULL,
+        amount INTEGER NOT NULL,
+        txid_last6 TEXT NOT NULL,
+        raw_text TEXT,
+        matched_ref TEXT,
+        created_at INTEGER NOT NULL
+      )`
+    ).run();
+    await env.DB.prepare(
+      "CREATE INDEX IF NOT EXISTS idx_bank_sms_tx ON bot_bank_sms (txid_last6, created_at)"
+    ).run();
+    ensuredBankSms = true;
+  } catch {
+  }
+}
+function normalizeMyanmarDigits(s) {
+  return s.replace(/[၀-၉]/g, (ch) => String(ch.charCodeAt(0) - 4160));
+}
+function parseBankNotification(raw, appHint) {
+  const text = normalizeMyanmarDigits(raw || "").trim();
+  if (!text || text.length < 8) return null;
+  if (/\b(transferred\s+to|sent\s+to|paid\s+to|payment\s+to|withdrawn|debited|cash\s*out)\b/i.test(text) || /လွှဲပေးပြီး|ပေးချေပြီး|ထုတ်ယူပြီး|ငွေလွှဲပြီး/.test(text)) {
+    if (!/\b(received|credited|incoming)\b/i.test(text) && !/လက်ခံရရှိ|ဝင်ငွေ|ငွေဝင်/.test(text)) {
+      return null;
+    }
+  }
+  const hint = (appHint || "").toLowerCase();
+  let channel = "other";
+  if (hint.includes("kpay") || hint.includes("kbz") || /kbzpay|kbz\s*pay|kpay/i.test(text)) {
+    channel = "kpay";
+  } else if (hint.includes("wave") || /wavepay|wave\s*money|wave/i.test(text)) {
+    channel = "wave";
+  }
+  const amtMatch = text.match(/(?:received|credited|amount|ငွေပမာဏ|လက်ခံရရှိ|ဝင်ငွေ|\+)[\s:]*([0-9][0-9,]{2,10})(?:\.\d{1,2})?\s*(?:mmk|ks|kyats?|ကျပ်)?/i) || text.match(/([0-9][0-9,]{2,10})(?:\.\d{1,2})?\s*(?:mmk|ks|kyats?|ကျပ်)/i);
+  if (!amtMatch) return null;
+  const amount = Math.round(Number(amtMatch[1].replace(/,/g, "")));
+  if (!Number.isFinite(amount) || amount < 100 || amount > 1e8) return null;
+  const txLabelMatch = text.match(
+    /(?:trans(?:action)?\s*(?:id|no\.?|ref)?|txid|ref(?:erence)?\s*(?:no\.?|id)?|လုပ်ဆောင်ချက်အမှတ်|အမှတ်စဉ်)[\s:#-]*([A-Za-z0-9]{6,26})/i
+  );
+  let fullTx = txLabelMatch ? txLabelMatch[1] : "";
+  if (!fullTx) {
+    const longNums = [...text.matchAll(/\b(\d{10,24})\b/g)].map((m) => m[1]);
+    if (longNums.length) {
+      longNums.sort((a, b) => b.length - a.length);
+      fullTx = longNums[0];
+    }
+  }
+  const txidLast6 = fullTx && fullTx.length >= 6 ? fullTx.slice(-6).toUpperCase() : "NOTX";
+  return { channel, amount, txidLast6 };
+}
+async function handleBankSmsWebhook(request, env) {
+  const url = new URL(request.url);
+  const expectedSecret = env.WEBHOOK_SECRET || "tmtech2026secret";
+  const provided = url.searchParams.get("secret") || request.headers.get("x-webhook-secret") || request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") || "";
+  if (provided !== expectedSecret) {
+    return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  }
+  let rawText = "";
+  let appHint = url.searchParams.get("app") || "";
+  const ct = (request.headers.get("content-type") || "").toLowerCase();
+  if (ct.includes("application/json")) {
+    const body = await request.json().catch(() => ({}));
+    rawText = String(body.text || body.message || body.body || body.notification || "");
+    if (body.app) appHint = String(body.app);
+  } else {
+    rawText = await request.text().catch(() => "");
+  }
+  const parsed = parseBankNotification(rawText, appHint);
+  if (!parsed) {
+    return Response.json({ ok: true, saved: false, reason: "ignored_or_unparsed" });
+  }
+  await ensureBankSmsTable(env);
+  const now = nowSec();
+  const dedupWindow = parsed.txidLast6 === "NOTX" ? 90 : 600;
+  const dup = await env.DB.prepare(
+    "SELECT id FROM bot_bank_sms WHERE amount = ? AND txid_last6 = ? AND created_at >= ? LIMIT 1"
+  ).bind(parsed.amount, parsed.txidLast6, now - dedupWindow).first();
+  if (dup) {
+    return Response.json({ ok: true, saved: false, duplicate: true, ...parsed });
+  }
+  await env.DB.prepare(
+    "INSERT INTO bot_bank_sms (channel, amount, txid_last6, raw_text, created_at) VALUES (?, ?, ?, ?, ?)"
+  ).bind(parsed.channel, parsed.amount, parsed.txidLast6, rawText.slice(0, 400), now).run();
+  return Response.json({ ok: true, saved: true, ...parsed });
+}
+async function verifyAgainstBankSms(env, expectedAmount, txnRef, claimRef) {
+  const cleanRef = (txnRef || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+  if (expectedAmount <= 0 || cleanRef.length < 4) return "";
+  const ref6 = cleanRef.slice(-6);
+  await ensureBankSmsTable(env);
+  const now = nowSec();
+  const hasListener = await env.DB.prepare(
+    "SELECT id FROM bot_bank_sms WHERE created_at >= ? LIMIT 1"
+  ).bind(now - 7 * 86400).first();
+  if (!hasListener) return "";
+  const match = await env.DB.prepare(
+    "SELECT id, channel, amount, matched_ref FROM bot_bank_sms WHERE txid_last6 = ? AND created_at >= ? ORDER BY id DESC LIMIT 1"
+  ).bind(ref6, now - 48 * 3600).first();
+  if (!match) {
+    const amtMatch = await env.DB.prepare(
+      "SELECT id, channel, amount, created_at FROM bot_bank_sms WHERE txid_last6 = 'NOTX' AND amount = ? AND matched_ref IS NULL AND created_at >= ? ORDER BY id DESC LIMIT 1"
+    ).bind(expectedAmount, now - 1800).first();
+    if (amtMatch) {
+      await env.DB.prepare("UPDATE bot_bank_sms SET matched_ref = ? WHERE id = ?").bind(claimRef, amtMatch.id).run();
+      const minsAgo = Math.max(1, Math.round((now - amtMatch.created_at) / 60));
+      return `
+\u{1F7E2} <b>KBZPAY NOTI MATCHED:</b> <code>${fmtMmk(amtMatch.amount)}</code> (${minsAgo}m ago \xB7 ${amtMatch.channel.toUpperCase()})`;
+    }
+    return `
+\u{1F7E1} <b>Bank Notification \u1019\u1010\u103D\u1031\u1037\u101E\u1031\u1038\u1015\u102B</b> (KBZPay/Wave App \u1011\u1032 \u1005\u1005\u103A\u1015\u1031\u1038\u1015\u102B)`;
+  }
+  if (match.matched_ref && match.matched_ref !== claimRef) {
+    return `
+\u{1F6A8} <b>BANK SMS ALREADY USED (${escHtml(match.matched_ref)})!</b>`;
+  }
+  if (match.amount !== expectedAmount) {
+    return `
+\u26A0\uFE0F <b>BANK SMS AMOUNT MISMATCH:</b> \u1018\u100F\u103A\u101D\u1004\u103A\u1004\u103D\u1031 <code>${fmtMmk(match.amount)}</code> (Order: ${fmtMmk(expectedAmount)})`;
+  }
+  if (!match.matched_ref) {
+    await env.DB.prepare("UPDATE bot_bank_sms SET matched_ref = ? WHERE id = ?").bind(claimRef, match.id).run();
+  }
+  return `
+\u{1F7E2} <b>BANK SMS VERIFIED:</b> <code>${fmtMmk(match.amount)}</code> \xB7 TxID <code>...${escHtml(ref6)}</code> (${match.channel.toUpperCase()})`;
+}
+async function getRecentBankSmsCount(env) {
+  await ensureBankSmsTable(env);
+  const r = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM bot_bank_sms WHERE created_at >= ?").bind(nowSec() - 7 * 86400).first();
+  return r?.cnt ?? 0;
+}
+
+// src/supplier_workflow.ts
+import { WorkflowEntrypoint } from "cloudflare:workers";
+
 // src/supplier.ts
 var BRAND_RULES = [
   ["ChatGPT", /\b(chatgpt|gpt|openai|sora|codex)\b/i],
@@ -485,8 +625,8 @@ var IGNORE_HOST_RE = /(^|\.)(t\.me|telegram\.me|telegram\.org|youtube\.com|youtu
 function isDocsOrSocialUrl(urlStr) {
   try {
     const u = new URL(urlStr);
-    if (IGNORE_HOST_RE.test(u.hostname)) return true;
-    return DOCS_URL_RE.test(u.pathname);
+    if (IGNORE_HOST_RE.test(u.hostname) || /(?:^|\.)python\.org$/i.test(u.hostname)) return true;
+    return DOCS_URL_RE.test(u.pathname) || /\/api-test(?:\/|$)/i.test(u.pathname);
   } catch {
     return false;
   }
@@ -1024,6 +1164,8 @@ async function fetchSupplierJson(source, docsUrl) {
     addUrl("https://api.prodseller.com/v1/products");
   } else if (source.base_url.includes("canboso.com") || /^tgb_/i.test(source.api_key)) {
     addUrl(`${origin || "https://canboso.com"}/api/v2/telegram-buyer/products`);
+  } else if (source.base_url.includes("toolorax.shop") || /^tox_shop_/i.test(source.api_key)) {
+    addUrl(`${origin || "https://toolorax.shop"}/shop-api/v1/products`);
   } else if (/^gord_/i.test(source.api_key) || docsUrl && /\/api\/v2\b/i.test(docsUrl) || /\/api\/v2\b/i.test(source.base_url)) {
     if (origin) addUrl(`${origin}/api/v2/products`);
   }
@@ -1068,6 +1210,7 @@ async function fetchSupplierJson(source, docsUrl) {
       "/v1/products",
       "/api/v1/products",
       "/api/v2/products",
+      "/shop-api/v1/products",
       "/api/products",
       "/api/v2/telegram-buyer/products"
     ];
@@ -2234,25 +2377,75 @@ async function isAiStreamStopped(chatId, draftId) {
     return false;
   }
 }
-async function askAiSupport(env, userQuestion, storeName, adminUsername, streamChatId) {
-  if (!env.AI) {
-    return `AI Support \u1000\u102D\u102F \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u1010\u101A\u103A\u104B` + (adminUsername ? ` Admin @${adminUsername.replace(/^@/, "")} \u1006\u102E \u1010\u102D\u102F\u1000\u103A\u101B\u102D\u102F\u1000\u103A\u1006\u1000\u103A\u101E\u103D\u101A\u103A\u1019\u1031\u1038\u1019\u103C\u1014\u103A\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A\u104B` : "");
+function extractBudgetMaxMmk(q) {
+  const norm = q.replace(/[၀-၉]/g, (ch) => String(ch.charCodeAt(0) - 4160));
+  const m = norm.match(/(\d[\d,]{2,7})\s*(?:ks|mmk|ကျပ်|အောက်|under|below)?/i);
+  if (!m) return null;
+  const val = Number(m[1].replace(/,/g, ""));
+  if (!Number.isFinite(val) || val < 1e3) return null;
+  if (/အောက်|under|below|max|budget|အထိ/i.test(norm)) return val;
+  return null;
+}
+function scoreProductForQuery(p, qLower, budgetMax) {
+  let score = 0;
+  const hay = `${p.category} ${p.name}`.toLowerCase();
+  const tokens = qLower.split(/[\s,./!?()]+/).filter((t) => t.length >= 2);
+  for (const t of tokens) {
+    if (hay.includes(t)) score += 6;
   }
-  const products = await env.DB.prepare(
-    "SELECT category, name, price, stock, warranty, delivery_type FROM bot_products WHERE active = 1 ORDER BY category, price ASC LIMIT 40"
+  const intentMap = [
+    [/youtube|ကြော်ငြာ|ဗီဒီယိုကြည့်|yt/i, /youtube|yt/i],
+    [/video|edit|တည်းဖြတ်|capcut|alight|premiere|filmora/i, /capcut|alight|adobe|premiere|filmora|canva/i],
+    [/design|ပုံပြင်|canva|photoshop|adobe|logo/i, /canva|adobe|photoshop|figma|picsart/i],
+    [/ai|chatgpt|gpt|claude|gemini|grok|cursor|perplexity|စာရေး|coding/i, /chatgpt|gpt|claude|gemini|grok|cursor|perplexity|copilot|ai/i],
+    [/vpn|လိုင်းကျော်|မြန်|nord|express|surfshark|outline/i, /vpn|nord|express|surfshark|outline|proton|windscribe/i],
+    [/movie|ရုပ်ရှင်|netflix|disney|prime|hbo|viu/i, /netflix|disney|prime|hbo|viu|apple tv/i],
+    [/music|သီချင်း|spotify|apple music/i, /spotify|music|youtube/i],
+    [/office|pdf|word|excel|microsoft|365|google one|drive|storage/i, /office|microsoft|365|adobe|google one|icloud|dropbox/i],
+    [/၁\s*နှစ်|1\s*year|1y|annual|တစ်နှစ်/i, /1\s*year|12\s*month|1y|year|annual/i],
+    [/၁\s*လ|1\s*month|1m|တစ်လ/i, /1\s*month|30\s*day|1m/i]
+  ];
+  for (const [qRe, pRe] of intentMap) {
+    if (qRe.test(qLower) && pRe.test(hay)) score += 10;
+  }
+  if (budgetMax !== null) {
+    if (p.price <= budgetMax) score += 8;
+    else score -= 12;
+  }
+  if (/ဈေးအသက်သာဆုံး|အသက်သာဆုံး|cheapest|cheap|ဈေးပေါ/i.test(qLower)) {
+    score += Math.max(0, 6 - Math.floor(p.price / 1e4));
+  }
+  return score;
+}
+async function askAiShoppingConcierge(env, userQuestion, storeName, adminUsername, streamChatId) {
+  if (!env.AI) {
+    return {
+      answer: `AI \u1008\u1031\u1038\u101D\u101A\u103A\u1021\u1000\u103C\u1036\u1015\u1031\u1038\u1000\u102D\u102F \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u1010\u101A\u103A\u104B` + (adminUsername ? ` Admin @${adminUsername.replace(/^@/, "")} \u1006\u102E \u1010\u102D\u102F\u1000\u103A\u101B\u102D\u102F\u1000\u103A\u1019\u1031\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A\u104B` : ""),
+      recommended: []
+    };
+  }
+  const allProds = await env.DB.prepare(
+    "SELECT id, category, name, price, stock, warranty FROM bot_products WHERE active = 1 AND stock > 0 ORDER BY price ASC LIMIT 120"
   ).all();
-  const catalogLines = products.results.length ? products.results.map(
-    (p) => `- [${p.category}] ${p.name}: ${fmtMmk(p.price)} | Stock: ${p.stock} | ${p.warranty} | ${p.delivery_type === "stock" ? "Instant" : "5-15 mins"}`
-  ).join("\n") : "(No products listed yet)";
+  const qLower = userQuestion.toLowerCase();
+  const budgetMax = extractBudgetMaxMmk(userQuestion);
+  const scored = allProds.results.map((p) => ({ p, s: scoreProductForQuery(p, qLower, budgetMax) })).sort((a, b) => b.s - a.s || a.p.price - b.p.price);
+  const topCatalog = scored.slice(0, 35).map((x) => x.p);
+  const byId = new Map(allProds.results.map((p) => [p.id, p]));
+  const catalogLines = topCatalog.length ? topCatalog.map(
+    (p) => `- [ID:${p.id}] [${p.category}] ${p.name}: ${fmtMmk(p.price)} | Stock: ${p.stock} | Warranty: ${p.warranty || "Standard"}`
+  ).join("\n") : "(No in-stock products)";
   const systemPrompt = [
-    `You are the helpful customer support assistant for "${storeName}", a digital products & AI subscriptions Telegram shop in Myanmar.`,
-    `Reply naturally in Burmese (Myanmar language) unless the user writes in English. Keep answers short, polite, accurate, and practical (under 6 lines).`,
-    `Payment methods: KBZPay, MMQR, and Wallet Balance inside this Telegram Bot.`,
-    `Never invent products, prices, or policies that are not in the catalog below.`,
-    adminUsername ? `For refunds or complex issues, direct the user to Admin @${adminUsername.replace(/^@/, "")} or the Live Chat button.` : "",
-    `Current Catalog:
+    `You are the Consultative Burmese AI Shopping Concierge for "${storeName}", a Myanmar digital accounts & AI subscriptions Telegram shop.`,
+    `Reply naturally in Burmese (Myanmar language) unless the user writes in English. Keep answers concise, helpful, and under 8 lines.`,
+    `When the user asks for product advice, comparisons, or budget picks, recommend the best 1 to 3 IN-STOCK products from the catalog below with exact MMK prices and brief reasons.`,
+    `Never invent products or prices not listed below. Payment methods: KBZPay, MMQR, Wallet.`,
+    `At the VERY END of your reply on its own last line, if you recommended any products from the catalog, output ONLY their numeric IDs in this exact format: RECOMMEND_IDS: 12, 34 (max 3 IDs). If no product applies, omit that line.`,
+    adminUsername ? `For refunds or account issues, direct the user to Admin @${adminUsername.replace(/^@/, "")} or the Support button.` : "",
+    `Live In-Stock Catalog:
 ${catalogLines}`
   ].filter(Boolean).join("\n\n");
+  let rawReply = "";
   if (streamChatId) {
     try {
       const streamOut = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
@@ -2260,7 +2453,7 @@ ${catalogLines}`
           { role: "system", content: systemPrompt },
           { role: "user", content: userQuestion.slice(0, 600) }
         ],
-        max_tokens: 350,
+        max_tokens: 380,
         stream: true
       });
       if (streamOut && typeof streamOut.getReader === "function") {
@@ -2284,13 +2477,154 @@ ${catalogLines}`
             const payload = trimmed.slice(5).trim();
             if (!payload || payload === "[DONE]") continue;
             try {
-              const obj = JSON.parse(payload);
-              if (obj.response) acc += obj.response;
+              const parsed = JSON.parse(payload);
+              if (parsed.response) acc += parsed.response;
             } catch {
             }
           }
           const nowMs = Date.now();
-          if (acc.trim().length > 4 && nowMs - lastFlush >= 350) {
+          const previewText = acc.replace(/\n?RECOMMEND_IDS:.*$/is, "").trim();
+          if (previewText && nowMs - lastFlush >= 380) {
+            lastFlush = nowMs;
+            if (await isAiStreamStopped(streamChatId, draftId)) {
+              stoppedByUser = true;
+              try {
+                await reader.cancel();
+              } catch {
+              }
+              break;
+            }
+            void sendMessageDraft(env, streamChatId, draftId, escHtml(previewText), true);
+          }
+        }
+        if (stoppedByUser) {
+          await clearAiStreamStop(streamChatId, draftId);
+          const partial = acc.replace(/\n?RECOMMEND_IDS:.*$/is, "").trim();
+          const finalStopped = partial ? `${partial}
+
+\u23F9 (AI \u1016\u103C\u1031\u1000\u103C\u102C\u1038\u1019\u103E\u102F\u1000\u102D\u102F \u101B\u1015\u103A\u1010\u1014\u1037\u103A\u101C\u102D\u102F\u1000\u103A\u1015\u102B\u1015\u103C\u102E)` : "\u23F9 AI \u1016\u103C\u1031\u1000\u103C\u102C\u1038\u1019\u103E\u102F\u1000\u102D\u102F \u101B\u1015\u103A\u1010\u1014\u1037\u103A\u101C\u102D\u102F\u1000\u103A\u1015\u102B\u1015\u103C\u102E\u104B";
+          await sendMessageDraft(env, streamChatId, draftId, escHtml(finalStopped), false);
+          return { answer: finalStopped, recommended: [] };
+        }
+        if (acc.trim()) {
+          rawReply = acc.trim();
+          const cleanPreview = rawReply.replace(/\n?RECOMMEND_IDS:.*$/is, "").trim();
+          await sendMessageDraft(env, streamChatId, draftId, escHtml(cleanPreview), false);
+        }
+      }
+    } catch {
+    }
+  }
+  if (!rawReply) {
+    try {
+      const out = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userQuestion.slice(0, 600) }
+        ],
+        max_tokens: 380
+      });
+      rawReply = out?.response?.trim() || "";
+    } catch (err) {
+      console.error("Workers AI concierge error:", err);
+    }
+  }
+  if (!rawReply) {
+    return {
+      answer: `AI \u1008\u1031\u1038\u101D\u101A\u103A\u1021\u1000\u103C\u1036\u1015\u1031\u1038 \u1001\u100F\u1019\u1021\u102C\u1038\u1016\u103C\u1005\u103A\u1014\u1031\u1015\u102B\u1010\u101A\u103A\u104B \u1001\u100F\u1014\u1031\u1019\u103E \u1015\u103C\u1014\u103A\u1019\u1031\u1038\u1000\u103C\u100A\u1037\u103A\u1015\u102B` + (adminUsername ? ` (\u101E\u102D\u102F\u1037) Admin @${adminUsername.replace(/^@/, "")} \u1006\u102E \u1010\u102D\u102F\u1000\u103A\u101B\u102D\u102F\u1000\u103A\u1019\u1031\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A\u104B` : "\u104B"),
+      recommended: []
+    };
+  }
+  const recIds = [];
+  const tagMatch = rawReply.match(/RECOMMEND_IDS:\s*([0-9,\s]+)/i);
+  if (tagMatch) {
+    for (const part of tagMatch[1].split(",")) {
+      const id = Number(part.trim());
+      if (byId.has(id) && !recIds.includes(id)) recIds.push(id);
+    }
+  }
+  const cleanAnswer = rawReply.replace(/\n?RECOMMEND_IDS:.*$/is, "").trim();
+  if (!recIds.length) {
+    const ansLower = cleanAnswer.toLowerCase();
+    for (const p of topCatalog) {
+      if (ansLower.includes(p.name.toLowerCase())) {
+        recIds.push(p.id);
+        if (recIds.length >= 3) break;
+      }
+    }
+  }
+  if (!recIds.length) {
+    for (const x of scored.slice(0, 3)) {
+      if (x.s >= 8) recIds.push(x.p.id);
+    }
+  }
+  const recommended = recIds.slice(0, 3).map((id) => byId.get(id)).filter(Boolean).map((p) => ({ id: p.id, name: p.name, price: p.price }));
+  return { answer: cleanAnswer, recommended };
+}
+async function askAiSetupTutor(env, productName, category, usageGuide, warranty, userQuestion, photoFileId, streamChatId) {
+  if (!env.AI) {
+    return "AI Setup \u1021\u1000\u1030\u1021\u100A\u102E \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u1010\u101A\u103A\u104B Admin Support \u1001\u101C\u102F\u1010\u103A\u1019\u103E\u1010\u1005\u103A\u1006\u1004\u1037\u103A \u1019\u1031\u1038\u1019\u103C\u1014\u103A\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A\u104B";
+  }
+  let visionNote = "";
+  if (photoFileId) {
+    try {
+      const diag = await analyzeWarrantyErrorScreenshot(env, photoFileId, productName, userQuestion);
+      if (diag) {
+        visionNote = diag.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      }
+    } catch {
+    }
+  }
+  const systemPrompt = [
+    `You are an expert Burmese Post-Sale Setup & Login Tutor for a Myanmar digital accounts & subscriptions shop.`,
+    `The buyer ALREADY purchased: "${productName}" (Category: ${category || "Digital Account"}).`,
+    usageGuide ? `Official Usage Guide:
+${usageGuide.slice(0, 700)}` : "",
+    warranty ? `Warranty Rule: ${warranty}` : "",
+    visionNote ? `Error Screenshot Analysis: ${visionNote.slice(0, 400)}` : "",
+    `Give clear, practical, step-by-step setup or login troubleshooting in natural Burmese (under 8 short lines).`,
+    `If the buyer is using a shared account, remind them NOT to change password/email/profile PIN.`,
+    `Only suggest contacting Admin Support / Warranty if the account genuinely looks locked, expired, or needs replacement.`
+  ].filter(Boolean).join("\n\n");
+  const userMsg = (userQuestion || "Login / Setup \u1021\u1006\u1004\u1037\u103A\u1006\u1004\u1037\u103A \u1000\u1030\u100A\u102E\u1015\u103C\u1031\u102C\u1015\u103C\u1015\u1031\u1038\u1015\u102B").slice(0, 600);
+  if (streamChatId) {
+    try {
+      const streamOut = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userMsg }
+        ],
+        max_tokens: 380,
+        stream: true
+      });
+      if (streamOut && typeof streamOut.getReader === "function") {
+        const reader = streamOut.getReader();
+        const decoder = new TextDecoder();
+        const draftId = Math.max(1, Math.floor(Date.now() % 1e9));
+        await clearAiStreamStop(streamChatId, draftId);
+        let acc = "";
+        let buf = "";
+        let lastFlush = 0;
+        let stoppedByUser = false;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split("\n");
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith("data:")) continue;
+            const payload = trimmed.slice(5).trim();
+            if (!payload || payload === "[DONE]") continue;
+            try {
+              const parsed = JSON.parse(payload);
+              if (parsed.response) acc += parsed.response;
+            } catch {
+            }
+          }
+          const nowMs = Date.now();
+          if (acc.trim() && nowMs - lastFlush >= 380) {
             lastFlush = nowMs;
             if (await isAiStreamStopped(streamChatId, draftId)) {
               stoppedByUser = true;
@@ -2324,16 +2658,16 @@ ${catalogLines}`
     const out = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
       messages: [
         { role: "system", content: systemPrompt },
-        { role: "user", content: userQuestion.slice(0, 600) }
+        { role: "user", content: userMsg }
       ],
-      max_tokens: 350
+      max_tokens: 380
     });
     const reply = out?.response?.trim();
     if (reply) return reply;
   } catch (err) {
-    console.error("Workers AI error:", err);
+    console.error("Workers AI setup tutor error:", err);
   }
-  return `AI Support \u1001\u100F\u1019\u1021\u102C\u1038\u1016\u103C\u1005\u103A\u1014\u1031\u1015\u102B\u1010\u101A\u103A\u104B \u1001\u100F\u1014\u1031\u1019\u103E \u1015\u103C\u1014\u103A\u1019\u1031\u1038\u1000\u103C\u100A\u1037\u103A\u1015\u102B` + (adminUsername ? ` (\u101E\u102D\u102F\u1037) Admin @${adminUsername.replace(/^@/, "")} \u1006\u102E \u1010\u102D\u102F\u1000\u103A\u101B\u102D\u102F\u1000\u103A\u1019\u1031\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A\u104B` : "\u104B");
+  return "AI Setup \u1021\u1000\u1030\u1021\u100A\u102E \u1001\u100F\u1019\u1021\u102C\u1038\u1016\u103C\u1005\u103A\u1014\u1031\u1015\u102B\u1010\u101A\u103A\u104B Admin Support \u1001\u101C\u102F\u1010\u103A\u1000\u102D\u102F \u1014\u103E\u102D\u1015\u103A\u1015\u103C\u102E\u1038 \u1019\u1031\u1038\u1019\u103C\u1014\u103A\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A\u104B";
 }
 function bytesToBase64(bytes) {
   let bin = "";
@@ -3478,14 +3812,17 @@ async function notifyAdminNewOrder(env, orderId, exactPhotoDup, forwardedSlip = 
   const sp = parseSplitMethod(order.payment_method);
   const dueAmt = sp.isSplit ? Math.max(0, order.total_amount - sp.walletUsed) : order.total_amount;
   const methodLabel = sp.isSplit ? `Split: Wallet ${fmtMmk(sp.walletUsed)} + ${sp.baseMethod === "mmqr" ? "MMQR" : "KBZPay"} ${fmtMmk(dueAmt)}` : order.payment_method === "wallet" ? "Wallet (Paid)" : order.payment_method === "mmqr" ? "MMQR" : "KBZPay";
-  const aiCheck = order.slip_file_id ? await analyzePaymentSlip(env, order.slip_file_id, dueAmt, "order", order.id) : null;
+  const [aiCheck, bankSmsLine] = await Promise.all([
+    order.slip_file_id ? analyzePaymentSlip(env, order.slip_file_id, dueAmt, "order", order.id) : Promise.resolve(null),
+    order.payment_method !== "wallet" && order.txn_ref ? verifyAgainstBankSms(env, dueAmt, order.txn_ref, order.order_no) : Promise.resolve("")
+  ]);
   let caption = `<b>New Order: ${escHtml(order.order_no)}</b>
 Customer: ${uname} (<code>${order.telegram_id}</code>)
 Product: <b>${escHtml(order.product_name)}</b> x${order.quantity}
 Supplier: <b>${supplierLabel}</b>
 Total: <b>${fmtMmk(order.total_amount)}</b> (${methodLabel})
 Cost: ${fmtMmk(order.cost_total)} \xB7 Profit: <b>+${fmtMmk(profit)}</b>` + (order.txn_ref ? `
-Ref: <code>${escHtml(order.txn_ref)}</code>` : "") + (aiCheck?.summaryHtml || "");
+Ref: <code>${escHtml(order.txn_ref)}</code>` : "") + bankSmsLine + (aiCheck?.summaryHtml || "");
   const targetEmail = await getOrderTargetEmail(env, order.id);
   if (targetEmail) {
     caption += `
@@ -3637,6 +3974,9 @@ Reason: ${escHtml(o.reject_reason)}`;
   if (o.status === "delivered") {
     kbRows.push([
       { text: "\u{1F4CB} \u1021\u101E\u102F\u1036\u1038\u1015\u103C\u102F\u1014\u100A\u103A\u1038 Checklist", callback_data: `chk:open:${o.id}:0`, style: "success" }
+    ]);
+    kbRows.push([
+      { text: "\u{1F916} AI Setup & Login \u1021\u1000\u1030\u1021\u100A\u102E", callback_data: `ord:aitutor:${o.id}`, style: "primary" }
     ]);
     if (wtyClaim?.status === "reviewing") {
       kbRows.push([
@@ -3980,6 +4320,30 @@ MMQR \u1004\u103D\u1031\u101C\u103D\u103E\u1032\u1015\u103C\u102E\u1038\u1015\u1
     await showOrderHistory(env, user.telegram_id, page, msgId);
     return true;
   }
+  if (data.startsWith("ord:aitutor:")) {
+    const oid = Number(data.split(":")[2]);
+    const o = await env.DB.prepare("SELECT id, order_no, product_name, status FROM bot_orders WHERE id = ? AND telegram_id = ?").bind(oid, user.telegram_id).first();
+    if (!o || o.status !== "delivered") {
+      await sendMessage(env, user.telegram_id, "Delivered \u1016\u103C\u1005\u103A\u1015\u103C\u102E\u1038\u101E\u102C\u1038 Order \u1019\u103B\u102C\u1038\u1021\u1010\u103D\u1000\u103A\u101E\u102C AI Setup \u1021\u1000\u1030\u1021\u100A\u102E \u101E\u102F\u1036\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u101E\u100A\u103A\u104B");
+      return true;
+    }
+    await setUserState(env, user.telegram_id, { action: "ai_setup_tutor", orderId: o.id });
+    await sendMessage(
+      env,
+      user.telegram_id,
+      `<b>\u{1F916} AI Setup & Login \u1021\u1000\u1030\u1021\u100A\u102E (${escHtml(o.order_no)})</b>
+Product: <b>${escHtml(o.product_name)}</b>
+
+Login \u101D\u1004\u103A\u1014\u100A\u103A\u1038\u104A 2FA \u1011\u100A\u1037\u103A\u1014\u100A\u103A\u1038 \u101E\u102D\u102F\u1037\u1019\u101F\u102F\u1010\u103A \u1000\u103C\u102F\u1036\u1014\u1031\u101B\u1010\u1032\u1037 Error \u1005\u102C / Screenshot \u1015\u102F\u1036\u1000\u102D\u102F \u1015\u102D\u102F\u1037\u1019\u1031\u1038\u101C\u102D\u102F\u1000\u103A\u1015\u102B \u2014 \u1019\u103C\u1014\u103A\u1019\u102C\u101C\u102D\u102F \u1021\u1006\u1004\u1037\u103A\u101C\u102D\u102F\u1000\u103A \u1016\u103C\u1031\u101B\u103E\u1004\u103A\u1038\u1015\u103C\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A:`,
+      {
+        inline_keyboard: [
+          [{ text: "\u{1F4E6} Back to Order", callback_data: `orders:view:${o.id}`, style: "primary" }],
+          [{ text: "\u{1F4AC} Admin Support", callback_data: `sup:ord:${o.id}`, style: "primary" }]
+        ]
+      }
+    );
+    return true;
+  }
   if (data.startsWith("orders:view:") || data.startsWith("ord:ref:")) {
     const oid = Number(data.split(":")[2]);
     await showOrderDetail(env, user.telegram_id, oid, msgId);
@@ -4113,7 +4477,7 @@ Amount: <b>${fmtMmk(top.amount)}</b> (${method === "mmqr" ? "MMQR" : "KBZPay"})
     await sendMessage(
       env,
       user.telegram_id,
-      "<b>\u1021\u1000\u1030\u1021\u100A\u102E / FAQ</b>\n\u1008\u1031\u1038\u1014\u103E\u102F\u1014\u103A\u1038\u1014\u1032\u1037 \u1015\u1005\u1039\u1005\u100A\u103A\u1038\u1021\u1000\u103C\u1031\u102C\u1004\u103A\u1038 \u1019\u1031\u1038\u1001\u103B\u1004\u103A\u1010\u102C \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B:",
+      "<b>\u{1F916} AI \u1008\u1031\u1038\u101D\u101A\u103A\u1021\u1000\u103C\u1036\u1015\u1031\u1038 / FAQ</b>\n\u101C\u102D\u102F\u1001\u103B\u1004\u103A\u1010\u1032\u1037 App\u104A Budget (\u1025\u1015\u1019\u102C '10,000 Ks \u1021\u1031\u102C\u1000\u103A Video Edit \u1018\u102C\u101B\u103E\u102D\u101C\u1032') \u101E\u102D\u102F\u1037\u1019\u101F\u102F\u1010\u103A \u1019\u1031\u1038\u1001\u103B\u1004\u103A\u1010\u102C \u1019\u103C\u1014\u103A\u1019\u102C\u101C\u102D\u102F \u101B\u102D\u102F\u1000\u103A\u1019\u1031\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A:",
       {
         inline_keyboard: [
           [{ text: "\u{1F4AC} Support", callback_data: "sup:live", style: "success" }],
@@ -4711,9 +5075,10 @@ ${topupNote}`
   const adminId = (env.ADMIN_TELEGRAM_ID || "").split(",")[0]?.trim();
   if (adminId) {
     const uname = user.username ? `@${escHtml(user.username)}` : `ID ${user.telegram_id}`;
-    const [aiCheck, dupPhoto] = await Promise.all([
+    const [aiCheck, dupPhoto, bankSmsLine] = await Promise.all([
       slipFileId ? analyzePaymentSlip(env, slipFileId, amount, "topup", topupId) : Promise.resolve(null),
-      checkAndRecordSlipHash(env, photoUniqueId, "topup", topupId, user.telegram_id)
+      checkAndRecordSlipHash(env, photoUniqueId, "topup", topupId, user.telegram_id),
+      verifyAgainstBankSms(env, amount, txnRef, topupNo)
     ]);
     const fwdLine = forwardedSlip ? `\u26A0\uFE0F <b>FORWARDED PHOTO:</b> \u1010\u1001\u103C\u102C\u1038 Chat \u1019\u103E Forward \u101C\u102F\u1015\u103A\u1015\u102D\u102F\u1037\u1011\u102C\u1038\u101E\u1031\u102C \u1015\u103C\u1031\u1005\u102C\u1015\u102F\u1036\u1016\u103C\u1005\u103A\u1015\u102B\u101E\u100A\u103A!
 ` : "";
@@ -4722,7 +5087,7 @@ ${topupNote}`
     const caption = fwdLine + `<b>Top-Up: ${topupNo}</b>
 Customer: ${uname} (<code>${user.telegram_id}</code>)
 Amount: <b>${fmtMmk(amount)}</b> (${method.toUpperCase()})
-Ref: <code>${escHtml(txnRef)}</code>` + dupLine + (aiCheck?.summaryHtml || "");
+Ref: <code>${escHtml(txnRef)}</code>` + bankSmsLine + dupLine + (aiCheck?.summaryHtml || "");
     const kb = {
       inline_keyboard: [
         [
@@ -4920,20 +5285,55 @@ async function handleCustomerStateMessage(env, msg, user, state, settings) {
     );
     return true;
   }
+  if (state.action === "ai_setup_tutor") {
+    void sendChatAction(env, user.telegram_id, "typing");
+    const o = await env.DB.prepare("SELECT id, order_no, product_id, product_name FROM bot_orders WHERE id = ? AND telegram_id = ?").bind(state.orderId, user.telegram_id).first();
+    if (!o) {
+      await setUserState(env, user.telegram_id, null);
+      return true;
+    }
+    const prod = await env.DB.prepare("SELECT category, usage_guide, warranty FROM bot_products WHERE id = ?").bind(o.product_id).first();
+    const tutorAns = await askAiSetupTutor(
+      env,
+      o.product_name,
+      prod?.category || "",
+      prod?.usage_guide || "",
+      prod?.warranty || "",
+      text || (photoId ? "\u1012\u102E Error Screenshot \u1000\u102D\u102F \u1000\u103C\u100A\u1037\u103A\u1015\u103C\u102E\u1038 \u1016\u103C\u1031\u101B\u103E\u1004\u103A\u1038\u1014\u100A\u103A\u1038 \u1015\u103C\u1031\u102C\u1015\u103C\u1015\u1031\u1038\u1015\u102B" : "Login / Setup \u1000\u1030\u100A\u102E\u1015\u1031\u1038\u1015\u102B"),
+      photoId,
+      user.telegram_id
+    );
+    await sendMessage(env, user.telegram_id, escHtml(tutorAns), {
+      inline_keyboard: [
+        [
+          { text: "\u{1F4E6} View Order", callback_data: `orders:view:${o.id}`, style: "primary" },
+          { text: "\u{1F4AC} Admin Support", callback_data: `sup:ord:${o.id}`, style: "primary" }
+        ],
+        [{ text: "\u2705 \u1021\u1006\u1004\u103A\u1015\u103C\u1031\u101E\u103D\u102C\u1038\u1015\u102B\u1015\u103C\u102E (Home)", callback_data: "home:menu", style: "success" }]
+      ]
+    });
+    return true;
+  }
   if (state.action === "ai_chat") {
     void sendChatAction(env, user.telegram_id, "typing");
-    const answer = await askAiSupport(
+    const res = await askAiShoppingConcierge(
       env,
       text || "Hello",
       settings.store_name || "TM-Tech Store",
       settings.admin_username || "",
       user.telegram_id
     );
-    await sendMessage(env, user.telegram_id, escHtml(answer), {
-      inline_keyboard: [
-        [{ text: "\u{1F4AC} Support", callback_data: "sup:live", style: "success" }],
-        [{ text: "Home", callback_data: "home:menu", style: "primary" }]
-      ]
+    const aiRows = res.recommended.map((p) => [
+      {
+        text: `\u{1F6CD} ${p.name.slice(0, 28)} \u2014 ${fmtMmk(p.price)}`,
+        callback_data: `shop:prod:${p.id}`,
+        style: "success"
+      }
+    ]);
+    aiRows.push([{ text: "\u{1F4AC} Support", callback_data: "sup:live", style: "primary" }]);
+    aiRows.push([{ text: "Home", callback_data: "home:menu", style: "primary" }]);
+    await sendMessage(env, user.telegram_id, escHtml(res.answer), {
+      inline_keyboard: aiRows
     });
     return true;
   }
@@ -5620,7 +6020,7 @@ async function handleAdminCallback(env, cb, admin, settings) {
     const t0 = Date.now();
     await ensureSupportTicketsTable(env);
     const lockCutoff = nowSec() - 900;
-    const [wh, uCnt, pCnt, oCnt, sCnt, tCnt, lockCnt, lastSync] = await Promise.all([
+    const [wh, uCnt, pCnt, oCnt, sCnt, tCnt, lockCnt, lastSync, bankSmsCnt] = await Promise.all([
       getWebhookInfo(env),
       env.DB.prepare("SELECT COUNT(*) AS cnt FROM bot_users").first(),
       env.DB.prepare("SELECT COUNT(*) AS cnt, SUM(CASE WHEN active = 1 AND stock > 0 THEN 1 ELSE 0 END) AS live FROM bot_products").first(),
@@ -5628,7 +6028,8 @@ async function handleAdminCallback(env, cb, admin, settings) {
       env.DB.prepare("SELECT COUNT(*) AS cnt FROM bot_sources WHERE active = 1").first(),
       env.DB.prepare("SELECT COUNT(*) AS cnt FROM bot_support_tickets WHERE status = 'open'").first(),
       env.DB.prepare("SELECT COALESCE(SUM(quantity), 0) AS qty FROM bot_orders WHERE status = 'pending_payment' AND created_at > ?").bind(lockCutoff).first(),
-      env.DB.prepare("SELECT MAX(last_synced_at) AS ts FROM bot_sources WHERE active = 1").first()
+      env.DB.prepare("SELECT MAX(last_synced_at) AS ts FROM bot_sources WHERE active = 1").first(),
+      getRecentBankSmsCount(env)
     ]);
     const dbMs = Date.now() - t0;
     const whStatus = wh.ok ? wh.last_error_message ? `\u26A0\uFE0F Error: ${escHtml(wh.last_error_message.slice(0, 80))}` : `\u{1F7E2} OK (Pending: ${wh.pending_update_count ?? 0})` : "\u{1F534} Check Failed";
@@ -5651,6 +6052,7 @@ async function handleAdminCallback(env, cb, admin, settings) {
 <b>Workers AI:</b> ${aiStatus}
 <b>Stock Lock:</b> ${lockStatus}
 <b>Workflows:</b> ${wfStatus}
+<b>Bank SMS:</b> ${bankSmsCnt > 0 ? `\u{1F7E2} Active (${bankSmsCnt} in 7d)` : "\u26AA Ready (/webhooks/bank-sms)"}
 <b>Edge Cache:</b> \u{1F7E2} Active (5m TTL)
 <b>Rate Limiter:</b> \u{1F7E2} Silent Shield ON`;
     await editMessageText(env, admin.telegram_id, msgId, text, {
@@ -7788,6 +8190,9 @@ var index_default = {
     setWorkerOrigin(url.origin);
     if ((url.pathname === "/webhooks/mmpay" || url.pathname === "/webhooks/mmpay-callback") && request.method === "POST") {
       return handleMmPayWebhook(request, env);
+    }
+    if (url.pathname === "/webhooks/bank-sms" && request.method === "POST") {
+      return handleBankSmsWebhook(request, env);
     }
     if (url.pathname === "/health") {
       return Response.json({ ok: true, bot: "tmtech-telegram-bot" });
