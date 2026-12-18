@@ -933,7 +933,7 @@ async function syncSupplierSource(env, source, docsUrl) {
       if (prev.external_id) existingMap.delete(prev.external_id);
       existingNameMap.delete(prev.name.trim().toLowerCase());
     }
-    const isActive = prev?.active === -1 ? -1 : stock > 0 && rawPrice > 0 ? 1 : 0;
+    const isActive = !prev || prev.active === -1 ? -1 : stock > 0 && rawPrice > 0 ? 1 : 0;
     const finalDesc = description;
     if (!prev) {
       stmts.push(
@@ -1003,21 +1003,29 @@ async function syncSupplierSource(env, source, docsUrl) {
   for (let i = 0; i < stmts.length; i += 50) {
     await env.DB.batch(stmts.slice(i, i + 50));
   }
-  await env.DB.prepare(
-    "UPDATE bot_sources SET last_synced_at = ?, base_url = ?, auth_header = ? WHERE id = ?"
-  ).bind(now, fetched.resolvedUrl || source.base_url, fetched.resolvedAuth || source.auth_header, source.id).run();
-  await dedupeSourcesAndProducts(env);
+  const nextBaseUrl = fetched.resolvedUrl || source.base_url;
+  const nextAuth = fetched.resolvedAuth || source.auth_header;
+  const metaChanged = nextBaseUrl !== source.base_url || nextAuth !== source.auth_header || !source.last_synced_at || now - source.last_synced_at >= 3600;
+  if (stmts.length > 0 || metaChanged) {
+    await env.DB.prepare(
+      "UPDATE bot_sources SET last_synced_at = ?, base_url = ?, auth_header = ? WHERE id = ?"
+    ).bind(now, nextBaseUrl, nextAuth, source.id).run();
+  }
+  if (created > 0 || updated > 0) {
+    await dedupeSourcesAndProducts(env);
+  }
   return { ok: true, total: items.length, created, updated, skipped };
 }
 async function repriceAllByFx(env, fxRate, profitMmk) {
   const rows = await env.DB.prepare(
-    "SELECT id, source_price_usd FROM bot_products WHERE source_price_usd IS NOT NULL AND source_price_usd > 0"
+    "SELECT id, source_price_usd, price, cost_mmk FROM bot_products WHERE source_price_usd IS NOT NULL AND source_price_usd > 0"
   ).all();
   const now = nowSec();
   const stmts = [];
   for (const r of rows.results) {
     const costMmk = Math.round(r.source_price_usd * fxRate);
     const price = calcMmkPrice(r.source_price_usd, fxRate, profitMmk);
+    if (r.price === price && r.cost_mmk === costMmk) continue;
     stmts.push(
       env.DB.prepare(
         "UPDATE bot_products SET price = ?, cost_mmk = ?, updated_at = ? WHERE id = ?"
@@ -1054,12 +1062,12 @@ async function dedupeSourcesAndProducts(env) {
     await env.DB.prepare("DELETE FROM bot_sources WHERE id = ?").bind(ds.id).run();
   }
   const allRows = await env.DB.prepare(
-    "SELECT id, name, external_id, updated_at, active FROM bot_products ORDER BY id DESC"
+    "SELECT id, source_id, name, external_id, updated_at, active FROM bot_products ORDER BY id DESC"
   ).all();
   const bestByName = /* @__PURE__ */ new Map();
   const toRemove = [];
   for (const r of allRows.results) {
-    const key = r.name.trim().toLowerCase().replace(/\s+/g, " ");
+    const key = `${r.source_id ?? 0}::${r.name.trim().toLowerCase().replace(/\s+/g, " ")}`;
     const cur = bestByName.get(key);
     if (!cur) {
       bestByName.set(key, r);
@@ -1298,6 +1306,277 @@ ${catalogLines}`
     console.error("Workers AI error:", err);
   }
   return `AI Support \u1001\u100F\u1019\u1021\u102C\u1038\u1016\u103C\u1005\u103A\u1014\u1031\u1015\u102B\u1010\u101A\u103A\u104B \u1001\u100F\u1014\u1031\u1019\u103E \u1015\u103C\u1014\u103A\u1019\u1031\u1038\u1000\u103C\u100A\u1037\u103A\u1015\u102B` + (adminUsername ? ` (\u101E\u102D\u102F\u1037) Admin @${adminUsername.replace(/^@/, "")} \u1006\u102E \u1010\u102D\u102F\u1000\u103A\u101B\u102D\u102F\u1000\u103A\u1019\u1031\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A\u104B` : "\u104B");
+}
+
+// src/mmpay.ts
+var cachedWorkerOrigin = "https://tmtech-bot.dpmmxrolando529810.workers.dev";
+function setWorkerOrigin(origin) {
+  if (origin && origin.startsWith("https://")) cachedWorkerOrigin = origin;
+}
+function getMmPayCallbackUrl() {
+  return `${cachedWorkerOrigin}/webhooks/mmpay`;
+}
+function isMmPayConfigured(env) {
+  return Boolean(
+    env.MMPAY_APP_ID?.trim() && env.MMPAY_PUBLISHABLE_KEY?.trim() && env.MMPAY_SECRET_KEY?.trim()
+  );
+}
+function isMmPaySandbox(env) {
+  const pk = env.MMPAY_PUBLISHABLE_KEY || "";
+  const sk = env.MMPAY_SECRET_KEY || "";
+  if (env.MMPAY_ENV?.toLowerCase() === "sandbox") return true;
+  if (env.MMPAY_ENV?.toLowerCase() === "production") return false;
+  return pk.includes("_test_") || sk.includes("_test_");
+}
+function getApiBaseUrl(env) {
+  return (env.MMPAY_API_BASE_URL || "https://api.myanmyanpay.com").replace(/\/+$/, "");
+}
+async function hmacSha256Hex(secret, message) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+async function mmPayHandshake(env, orderId, orderNonce) {
+  const sandbox = isMmPaySandbox(env);
+  const endpoint = `${getApiBaseUrl(env)}/payments/${sandbox ? "sandbox-handshake" : "handshake"}`;
+  const bodyString = JSON.stringify({ orderId, nonce: orderNonce });
+  const hsNonce = Date.now().toString();
+  const sig = await hmacSha256Hex(env.MMPAY_SECRET_KEY, `${hsNonce}.${bodyString}`);
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      body: bodyString,
+      headers: {
+        Authorization: `Bearer ${env.MMPAY_PUBLISHABLE_KEY}`,
+        "X-Mmpay-Nonce": hsNonce,
+        "X-Mmpay-Signature": sig,
+        "Content-Type": "application/json"
+      },
+      signal: AbortSignal.timeout(1e4)
+    });
+    const data = await res.json();
+    if (!res.ok || !data.token) {
+      return { ok: false, error: data.message || data.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, token: data.token };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "handshake_error" };
+  }
+}
+async function createMmPayQr(env, params) {
+  if (!isMmPayConfigured(env)) {
+    return { ok: false, error: "mmpay_not_configured" };
+  }
+  const sandbox = isMmPaySandbox(env);
+  const endpoint = `${getApiBaseUrl(env)}/payments/${sandbox ? "sandbox-create" : "create"}`;
+  const nonce = Date.now().toString();
+  const payload = {
+    appId: env.MMPAY_APP_ID,
+    nonce,
+    amount: Math.round(params.amount),
+    orderId: params.orderId,
+    callbackUrl: params.callbackUrl,
+    customMessage: (params.customMessage || "TM-Tech Store").slice(0, 140),
+    items: params.items
+  };
+  const bodyString = JSON.stringify(payload);
+  const sig = await hmacSha256Hex(env.MMPAY_SECRET_KEY, `${nonce}.${bodyString}`);
+  const hs = await mmPayHandshake(env, params.orderId, nonce);
+  if (!hs.ok || !hs.token) {
+    return { ok: false, error: `Handshake failed: ${hs.error}` };
+  }
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      body: bodyString,
+      headers: {
+        Authorization: `Bearer ${env.MMPAY_PUBLISHABLE_KEY}`,
+        "X-Mmpay-Btoken": hs.token,
+        "X-Mmpay-Nonce": nonce,
+        "X-Mmpay-Signature": sig,
+        "Content-Type": "application/json"
+      },
+      signal: AbortSignal.timeout(12e3)
+    });
+    const data = await res.json();
+    if (!res.ok || !data.qr) {
+      return { ok: false, error: data.message || data.error || `HTTP ${res.status}` };
+    }
+    const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=512x512&margin=16&data=${encodeURIComponent(
+      data.qr
+    )}`;
+    return {
+      ok: true,
+      qr: data.qr,
+      qrImageUrl,
+      vendorQrRefId: data.vendorQrRefId,
+      isSandbox: sandbox
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "create_error" };
+  }
+}
+async function cancelMmPayOrder(env, orderId) {
+  if (!isMmPayConfigured(env)) return;
+  const sandbox = isMmPaySandbox(env);
+  const endpoint = `${getApiBaseUrl(env)}/payments/${sandbox ? "sandbox-cancel" : "cancel"}`;
+  const nonce = Date.now().toString();
+  const bodyString = JSON.stringify({ orderId, nonce });
+  const sig = await hmacSha256Hex(env.MMPAY_SECRET_KEY, `${nonce}.${bodyString}`);
+  const hs = await mmPayHandshake(env, orderId, nonce);
+  if (!hs.ok || !hs.token) return;
+  try {
+    await fetch(endpoint, {
+      method: "POST",
+      body: bodyString,
+      headers: {
+        Authorization: `Bearer ${env.MMPAY_PUBLISHABLE_KEY}`,
+        "X-Mmpay-Btoken": hs.token,
+        "X-Mmpay-Nonce": nonce,
+        "X-Mmpay-Signature": sig,
+        "Content-Type": "application/json"
+      },
+      signal: AbortSignal.timeout(8e3)
+    });
+  } catch {
+  }
+}
+async function verifyMmPayWebhook(env, rawBody, nonce, expectedSignature) {
+  if (!env.MMPAY_SECRET_KEY || !rawBody || !nonce || !expectedSignature) return false;
+  const computed = await hmacSha256Hex(env.MMPAY_SECRET_KEY, `${nonce}.${rawBody}`);
+  return timingSafeEqual(computed.toLowerCase(), expectedSignature.trim().toLowerCase());
+}
+async function handleMmPayWebhook(request, env) {
+  if (!isMmPayConfigured(env)) {
+    return Response.json({ ok: false, error: "mmpay_not_configured" }, { status: 503 });
+  }
+  const rawBody = await request.text();
+  const nonce = request.headers.get("X-Mmpay-Nonce") || request.headers.get("x-mmpay-nonce") || "";
+  const sig = request.headers.get("X-Mmpay-Signature") || request.headers.get("x-mmpay-signature") || "";
+  const valid = await verifyMmPayWebhook(env, rawBody, nonce, sig);
+  if (!valid) {
+    return Response.json({ ok: false, error: "invalid_signature" }, { status: 401 });
+  }
+  let tx;
+  try {
+    tx = JSON.parse(rawBody);
+  } catch {
+    return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
+  }
+  const orderId = (tx.orderId || "").trim();
+  if (!orderId) {
+    return Response.json({ received: true, ignored: "missing_order_id" }, { status: 200 });
+  }
+  if (tx.status === "SUCCESS" && tx.condition === "TOUCHED") {
+    return Response.json({ received: true, heartbeat: true }, { status: 200 });
+  }
+  const ref = (tx.transactionRefId || tx.vendorQrRefId || orderId).slice(0, 48);
+  const now = nowSec();
+  const settings = await getSettings(env);
+  const isOffline = settings.admin_online === "0";
+  const offlineNote = (settings.offline_note || "").trim() || "\u1019\u1014\u1000\u103A Admin Online \u1016\u103C\u1005\u103A\u1001\u103B\u102D\u1014\u103A \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038\u1015\u102D\u102F\u1037\u1006\u1031\u102C\u1004\u103A\u1015\u1031\u1038\u1015\u102B\u1019\u101A\u103A \u1040\u101A\u103A\u101A\u1030\u1021\u102C\u1038\u1015\u1031\u1038\u1019\u103E\u102F\u1021\u1010\u103D\u1000\u103A \u1000\u103B\u1031\u1038\u1007\u1030\u1038\u1010\u1004\u103A\u1015\u102B\u1010\u101A\u103A";
+  if (orderId.startsWith("ORD-")) {
+    const order = await env.DB.prepare("SELECT * FROM bot_orders WHERE order_no = ? LIMIT 1").bind(orderId).first();
+    if (!order) {
+      return Response.json({ received: true, ignored: "order_not_found" }, { status: 200 });
+    }
+    if (tx.status === "SUCCESS") {
+      if (order.status !== "pending_payment") {
+        return Response.json({ received: true, duplicate: true }, { status: 200 });
+      }
+      if (Number(tx.amount) < order.total_amount) {
+        return Response.json({ received: true, ignored: "amount_mismatch" }, { status: 200 });
+      }
+      await env.DB.prepare(
+        "UPDATE bot_orders SET status = 'pending_review', txn_ref = ?, updated_at = ? WHERE id = ? AND status = 'pending_payment'"
+      ).bind(`MMQR:${ref}`, now, order.id).run();
+      const tail = isOffline ? escHtml(offlineNote) : "Admin \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038\u1015\u102D\u102F\u1037\u1006\u1031\u102C\u1004\u103A\u1015\u1031\u1038\u1015\u102B\u1019\u101A\u103A \u1040\u101A\u103A\u101A\u1030\u1021\u102C\u1038\u1015\u1031\u1038\u1019\u103E\u102F\u1021\u1010\u103D\u1000\u103A \u1000\u103B\u1031\u1038\u1007\u1030\u1038\u1010\u1004\u103A\u1015\u102B\u1010\u101A\u103A";
+      await sendMessage(
+        env,
+        order.telegram_id,
+        `<b>\u2705 \u1004\u103D\u1031\u1015\u1031\u1038\u1001\u103B\u1031\u1019\u103E\u102F \u1021\u1031\u102C\u1004\u103A\u1019\u103C\u1004\u103A\u1015\u102B\u1015\u103C\u102E (Order Confirmed)</b> \u2014 ${tail}
+
+Order: <code>${escHtml(order.order_no)}</code>
+Product: ${escHtml(order.product_name)} x${order.quantity}
+Paid: <b>${fmtMmk(order.total_amount)}</b> (Auto MMQR)
+Ref: <code>${escHtml(ref)}</code>`,
+        { inline_keyboard: [[{ text: "My Orders", callback_data: "orders:list:0" }]] }
+      );
+      await notifyAdminNewOrder(env, order.id);
+      return Response.json({ received: true, order: order.order_no, status: "confirmed" }, { status: 200 });
+    }
+    if (tx.status === "EXPIRED" || tx.status === "CANCELLED" || tx.status === "FAILED") {
+      if (order.status === "pending_payment") {
+        await env.DB.prepare(
+          "UPDATE bot_orders SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'pending_payment'"
+        ).bind(now, order.id).run();
+      }
+    }
+    return Response.json({ received: true }, { status: 200 });
+  }
+  if (orderId.startsWith("TOP-")) {
+    const top = await env.DB.prepare("SELECT * FROM bot_topups WHERE topup_no = ? LIMIT 1").bind(orderId).first();
+    if (!top) {
+      return Response.json({ received: true, ignored: "topup_not_found" }, { status: 200 });
+    }
+    if (tx.status === "SUCCESS") {
+      if (top.status !== "pending_payment") {
+        return Response.json({ received: true, duplicate: true }, { status: 200 });
+      }
+      if (Number(tx.amount) < top.amount) {
+        return Response.json({ received: true, ignored: "amount_mismatch" }, { status: 200 });
+      }
+      await Promise.all([
+        env.DB.prepare(
+          "UPDATE bot_topups SET status = 'approved', txn_ref = ?, updated_at = ? WHERE id = ? AND status = 'pending_payment'"
+        ).bind(`MMQR:${ref}`, now, top.id).run(),
+        addBalance(env, top.telegram_id, top.amount)
+      ]);
+      const adminId = (env.ADMIN_TELEGRAM_ID || "").split(",")[0]?.trim();
+      const tasks = [
+        sendMessage(
+          env,
+          top.telegram_id,
+          `<b>\u2705 Auto Top-Up \u1021\u1031\u102C\u1004\u103A\u1019\u103C\u1004\u103A\u1015\u102B\u1015\u103C\u102E</b>
+ID: <code>${escHtml(top.topup_no)}</code>
+Added: <b>+${fmtMmk(top.amount)}</b> (Auto MMQR)
+Ref: <code>${escHtml(ref)}</code>`,
+          { inline_keyboard: [[{ text: "\u{1F6CD} \u101D\u101A\u103A\u101A\u1030\u101B\u1014\u103A", callback_data: "shop:cats", style: "primary" }]] }
+        )
+      ];
+      if (adminId) {
+        tasks.push(
+          sendMessage(
+            env,
+            adminId,
+            `<b>Auto MMQR Top-Up</b>
+ID: <code>${escHtml(top.topup_no)}</code>
+Customer: <code>${top.telegram_id}</code>
+Amount: <b>+${fmtMmk(top.amount)}</b>
+Ref: <code>${escHtml(ref)}</code>`
+          )
+        );
+      }
+      await Promise.all(tasks);
+      return Response.json({ received: true, topup: top.topup_no, status: "credited" }, { status: 200 });
+    }
+  }
+  return Response.json({ received: true }, { status: 200 });
 }
 
 // src/customer.ts
@@ -1679,6 +1958,32 @@ Paid: <b>${fmtMmk(total)}</b>`,
     now
   ).run();
   const orderId = Number(res.meta?.last_row_id);
+  const kb = {
+    inline_keyboard: [[{ text: "Cancel Order", callback_data: `ord:cancel:${orderId}`, style: "danger" }]]
+  };
+  if (method === "mmqr" && isMmPayConfigured(env)) {
+    const mm = await createMmPayQr(env, {
+      orderId: orderNo,
+      amount: total,
+      callbackUrl: getMmPayCallbackUrl(),
+      customMessage: `${p.name} x${qty}`.slice(0, 120),
+      items: [{ name: p.name.slice(0, 80), amount: p.price, quantity: qty }]
+    });
+    if (mm.ok && mm.qrImageUrl) {
+      await setUserState(env, user.telegram_id, null);
+      const autoCaption = `<b>Order: <code>${orderNo}</code></b>${mm.isSandbox ? " [SANDBOX]" : ""}
+Product: ${escHtml(p.name)} x${qty}
+Amount: <b>${fmtMmk(total)}</b>
+Timer: <b>15 mins</b>
+
+MMQR \u1000\u102D\u102F Scan \u1016\u1010\u103A\u1015\u103C\u102E\u1038 \u1004\u103D\u1031\u1001\u103B\u1031\u1015\u102B (\u1015\u102F\u1036\u1000\u102D\u102F\u1014\u103E\u102D\u1015\u103A\u104D Save / Download QR \u101C\u102F\u1015\u103A\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u101E\u100A\u103A)\u104B
+\u1004\u103D\u1031\u101D\u1004\u103A\u1015\u103C\u102E\u1038\u1010\u102C\u1014\u1032\u1037 Auto \u1021\u1010\u100A\u103A\u1015\u103C\u102F\u1015\u1031\u1038\u1015\u102B\u1019\u101A\u103A (\u1015\u103C\u1031\u1005\u102C\u1015\u102D\u102F\u1037\u1005\u101B\u102C \u1019\u101C\u102D\u102F\u1015\u102B)\u104B
+
+<i>Payment powered by myanmyanpay</i>`;
+      const sent = await sendPhoto(env, user.telegram_id, mm.qrImageUrl, autoCaption, kb);
+      if (sent.ok) return;
+    }
+  }
   const [settings] = await Promise.all([
     getSettings(env),
     setUserState(env, user.telegram_id, { action: "await_order_slip", orderId })
@@ -1696,9 +2001,6 @@ Name: ${escHtml(accName || "Set via /admin")}
 ` + (method === "kpay" ? `Phone: <code>${escHtml(phone)}</code>
 ` : "") + `
 \u1004\u103D\u1031\u101C\u103D\u103E\u1032\u1015\u103C\u102E\u1038\u1015\u102B\u1000 \u1015\u103C\u1031\u1005\u102C\u1015\u102F\u1036 \u1014\u103E\u1004\u1037\u103A \u1014\u1031\u102C\u1000\u103A\u1006\u102F\u1036\u1038 \u1046 \u101C\u102F\u1036\u1038 \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u104B`;
-  const kb = {
-    inline_keyboard: [[{ text: "Cancel Order", callback_data: `ord:cancel:${orderId}`, style: "danger" }]]
-  };
   if (qrFileId) {
     await sendPhoto(env, user.telegram_id, qrFileId, caption, kb);
   } else {
@@ -1710,13 +2012,23 @@ async function notifyAdminNewOrder(env, orderId) {
   if (!order) return;
   const adminId = (env.ADMIN_TELEGRAM_ID || "").split(",")[0]?.trim();
   if (!adminId) return;
+  const prodMeta = await env.DB.prepare(
+    `SELECT s.name AS source_name, p.source_price_usd
+     FROM bot_products p
+     LEFT JOIN bot_sources s ON p.source_id = s.id
+     WHERE p.id = ?`
+  ).bind(order.product_id).first();
+  const supplierLabel = prodMeta?.source_name ? escHtml(prodMeta.source_name) : "Manual / Pre-Stock";
+  const profit = Math.max(0, order.total_amount - order.cost_total);
   const uname = order.username ? `@${escHtml(order.username)}` : `ID ${order.telegram_id}`;
   const methodLabel = order.payment_method === "wallet" ? "Wallet (Paid)" : order.payment_method === "mmqr" ? "MMQR" : "KBZPay";
   const caption = `<b>New Order: ${escHtml(order.order_no)}</b>
 Customer: ${uname} (<code>${order.telegram_id}</code>)
 Product: <b>${escHtml(order.product_name)}</b> x${order.quantity}
+Supplier: <b>${supplierLabel}</b>
 Total: <b>${fmtMmk(order.total_amount)}</b> (${methodLabel})
-` + (order.txn_ref ? `Ref: <code>${escHtml(order.txn_ref)}</code>` : "");
+Cost: ${fmtMmk(order.cost_total)} \xB7 Profit: <b>+${fmtMmk(profit)}</b>` + (order.txn_ref ? `
+Ref: <code>${escHtml(order.txn_ref)}</code>` : "");
   const kb = {
     inline_keyboard: [
       [
@@ -1800,12 +2112,15 @@ Reason: ${escHtml(o.reject_reason)}`;
 
 \u23F3 Admin Online \u1016\u103C\u1005\u103A\u1001\u103B\u102D\u1014\u103A \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038 \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A\u104B`;
   }
-  const kb = {
-    inline_keyboard: [
-      [{ text: "Back to Orders", callback_data: "orders:list:0", style: "primary" }],
-      [{ text: "Home", callback_data: "home:menu", style: "primary" }]
-    ]
-  };
+  const kbRows = [];
+  if (o.status === "delivered") {
+    kbRows.push([
+      { text: "\u{1F6E0} Warranty / \u1015\u103C\u103F\u1014\u102C\u1010\u1004\u103A\u101B\u1014\u103A", callback_data: `wty:start:${o.id}`, style: "danger" }
+    ]);
+  }
+  kbRows.push([{ text: "Back to Orders", callback_data: "orders:list:0", style: "primary" }]);
+  kbRows.push([{ text: "Home", callback_data: "home:menu", style: "primary" }]);
+  const kb = { inline_keyboard: kbRows };
   if (editMsgId) await editMessageText(env, chatId, editMsgId, text, kb);
   else await sendMessage(env, chatId, text, kb);
 }
@@ -1932,9 +2247,15 @@ async function handleCustomerCallback(env, cb, user, settings) {
   }
   if (data.startsWith("ord:cancel:")) {
     const oid = Number(data.split(":")[2]);
+    const ord = await env.DB.prepare(
+      "SELECT order_no, payment_method FROM bot_orders WHERE id = ? AND telegram_id = ? AND status = 'pending_payment'"
+    ).bind(oid, user.telegram_id).first();
     await env.DB.prepare(
       "UPDATE bot_orders SET status = 'cancelled', updated_at = ? WHERE id = ? AND telegram_id = ? AND status = 'pending_payment'"
     ).bind(nowSec(), oid, user.telegram_id).run();
+    if (ord && ord.payment_method === "mmqr" && isMmPayConfigured(env)) {
+      await cancelMmPayOrder(env, ord.order_no);
+    }
     await setUserState(env, user.telegram_id, null);
     await showMainMenu(env, user, settings);
     return true;
@@ -2027,6 +2348,90 @@ async function handleCustomerCallback(env, cb, user, settings) {
     );
     return true;
   }
+  if (data.startsWith("wty:start:")) {
+    const oid = Number(data.split(":")[2]);
+    const ord = await env.DB.prepare(
+      "SELECT * FROM bot_orders WHERE id = ? AND telegram_id = ? AND status = 'delivered'"
+    ).bind(oid, user.telegram_id).first();
+    if (!ord) {
+      await sendMessage(env, user.telegram_id, "Delivered \u1016\u103C\u1005\u103A\u1015\u103C\u102E\u1038\u101E\u102C\u1038 Order \u1019\u103B\u102C\u1038\u1000\u102D\u102F\u101E\u102C Warranty \u1010\u1004\u103A\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u101E\u100A\u103A\u104B");
+      return true;
+    }
+    await setUserState(env, user.telegram_id, { action: "warranty_account", orderId: ord.id });
+    await sendMessage(
+      env,
+      user.telegram_id,
+      `<b>\u{1F6E0} Warranty Claim (1/3)</b>
+Order: <code>${escHtml(ord.order_no)}</code>
+Product: <b>${escHtml(ord.product_name)}</b>
+
+\u1041\u104B \u101D\u101A\u103A\u1011\u102C\u1038\u1010\u1032\u1037 Product / Account \u1021\u1001\u103B\u1000\u103A\u1021\u101C\u1000\u103A \u1021\u1015\u103C\u100A\u1037\u103A\u1021\u1005\u102F\u1036 (Email / Password / Key) \u1000\u102D\u102F \u1015\u103C\u1014\u103A\u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:`,
+      { inline_keyboard: [[{ text: "Cancel", callback_data: "wty:cancel", style: "danger" }]] }
+    );
+    return true;
+  }
+  if (data === "wty:cancel") {
+    await setUserState(env, user.telegram_id, null);
+    await showMainMenu(env, user, settings, msgId);
+    return true;
+  }
+  if (data.startsWith("wty:submit:")) {
+    const rawState = user.state ? JSON.parse(user.state) : null;
+    if (!rawState || rawState.action !== "warranty_confirm") {
+      await sendMessage(env, user.telegram_id, "Warranty \u1021\u1001\u103B\u1000\u103A\u1021\u101C\u1000\u103A \u1019\u1015\u103C\u100A\u1037\u103A\u1005\u102F\u1036\u101E\u1031\u1038\u1015\u102B\u104B Order \u1011\u1032\u1000\u1014\u1031 \u1015\u103C\u1014\u103A\u1005\u1010\u1004\u103A\u1015\u1031\u1038\u1015\u102B\u104B");
+      return true;
+    }
+    if (!rawState.accountInfo.trim() || !rawState.photoFileId || !rawState.errorText.trim()) {
+      await sendMessage(env, user.telegram_id, "\u1021\u1001\u103B\u1000\u103A\u1021\u101C\u1000\u103A \u1043 \u1001\u102F\u101C\u102F\u1036\u1038 \u1021\u1015\u103C\u100A\u1037\u103A\u1021\u1005\u102F\u1036 \u1019\u1016\u103C\u1005\u103A\u101E\u1031\u1038\u1015\u102B\u104B");
+      return true;
+    }
+    const ord = await env.DB.prepare("SELECT * FROM bot_orders WHERE id = ? AND telegram_id = ?").bind(rawState.orderId, user.telegram_id).first();
+    await setUserState(env, user.telegram_id, null);
+    if (!ord) return true;
+    const adminId = (env.ADMIN_TELEGRAM_ID || "").split(",")[0]?.trim();
+    if (adminId) {
+      const supMeta = await env.DB.prepare(
+        `SELECT s.name AS source_name FROM bot_products p LEFT JOIN bot_sources s ON p.source_id = s.id WHERE p.id = ?`
+      ).bind(ord.product_id).first();
+      const supLabel = supMeta?.source_name ? escHtml(supMeta.source_name) : "Manual / Pre-Stock";
+      const uname = user.username ? `@${escHtml(user.username)}` : escHtml(user.first_name || "Customer");
+      const origKey = (ord.delivered_key || "-").slice(0, 220);
+      const caption = `<b>\u{1F6E0} Warranty Claim \u2014 ${escHtml(ord.order_no)}</b>
+Customer: ${uname} (<code>${user.telegram_id}</code>)
+Product: <b>${escHtml(ord.product_name)}</b> x${ord.quantity}
+Supplier: <b>${supLabel}</b> \xB7 Paid: <b>${fmtMmk(ord.total_amount)}</b>
+
+<b>1) Customer \u1015\u102D\u102F\u1037\u1010\u1032\u1037 Account:</b>
+<code>${escHtml(rawState.accountInfo.slice(0, 250))}</code>
+
+<b>2) Error \u1021\u1000\u103C\u1031\u102C\u1004\u103A\u1038\u1021\u101B\u102C:</b>
+${escHtml(rawState.errorText.slice(0, 250))}
+
+<b>DB Original Key:</b>
+<code>${escHtml(origKey)}</code>`;
+      const adminKb = {
+        inline_keyboard: [
+          [{ text: "\u{1F501} Replace (\u1021\u101E\u1005\u103A\u1015\u103C\u1014\u103A\u1015\u1031\u1038)", callback_data: `adm:wty:rep:${ord.id}`, style: "success" }],
+          [
+            { text: "\u{1F4B8} Refund Wallet", callback_data: `adm:wty:ref:${ord.id}`, style: "primary" },
+            { text: "\u274C Reject Claim", callback_data: `adm:wty:rej:${ord.id}`, style: "danger" }
+          ]
+        ]
+      };
+      await sendPhoto(env, adminId, rawState.photoFileId, caption.slice(0, 1020), adminKb);
+    }
+    const waitNote = isAdminOffline(settings) ? escHtml(getOfflineNotice(settings)) : "Admin \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 \u1021\u1019\u103C\u1014\u103A\u1006\u102F\u1036\u1038 \u1016\u103C\u1031\u101B\u103E\u1004\u103A\u1038\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A\u104B";
+    await sendMessage(
+      env,
+      user.telegram_id,
+      `<b>\u2705 Warranty Claim \u1010\u1004\u103A\u1015\u103C\u102E\u1038\u1015\u102B\u1015\u103C\u102E</b>
+Order: <code>${escHtml(ord.order_no)}</code>
+
+${waitNote}`,
+      { inline_keyboard: [[{ text: "Home", callback_data: "home:menu", style: "primary" }]] }
+    );
+    return true;
+  }
   return false;
 }
 async function sendTopupPaymentScreen(env, user, method, amount, settings) {
@@ -2041,6 +2446,37 @@ async function sendTopupPaymentScreen(env, user, method, amount, settings) {
   if (amount < 1e3) {
     await sendMessage(env, user.telegram_id, "\u1021\u1014\u100A\u103A\u1038\u1006\u102F\u1036\u1038 1,000 MMK \u1016\u103C\u100A\u1037\u103A\u101B\u1015\u102B\u1019\u100A\u103A\u104B");
     return;
+  }
+  if (method === "mmqr" && isMmPayConfigured(env)) {
+    const topupNo = genCode("TOP");
+    const now = nowSec();
+    await env.DB.prepare(
+      `INSERT INTO bot_topups
+        (topup_no, telegram_id, username, amount, payment_method, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'mmqr', 'pending_payment', ?, ?)`
+    ).bind(topupNo, user.telegram_id, user.username, amount, now, now).run();
+    const mm = await createMmPayQr(env, {
+      orderId: topupNo,
+      amount,
+      callbackUrl: getMmPayCallbackUrl(),
+      customMessage: `Wallet Top-Up ${topupNo}`,
+      items: [{ name: "Wallet Top-Up", amount, quantity: 1 }]
+    });
+    if (mm.ok && mm.qrImageUrl) {
+      await setUserState(env, user.telegram_id, null);
+      const autoCaption = `<b>Wallet Top-Up: <code>${topupNo}</code></b>${mm.isSandbox ? " [SANDBOX]" : ""}
+Amount: <b>${fmtMmk(amount)}</b>
+Timer: <b>15 mins</b>
+
+MMQR \u1000\u102D\u102F Scan \u1016\u1010\u103A\u1015\u103C\u102E\u1038 \u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A\u1015\u102B (\u1015\u102F\u1036\u1000\u102D\u102F\u1014\u103E\u102D\u1015\u103A\u104D Save / Download QR \u101C\u102F\u1015\u103A\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u101E\u100A\u103A)\u104B
+\u1004\u103D\u1031\u101D\u1004\u103A\u1015\u103C\u102E\u1038\u1010\u102C\u1014\u1032\u1037 Wallet \u1011\u1032 Auto \u1011\u100A\u1037\u103A\u1015\u1031\u1038\u1015\u102B\u1019\u101A\u103A (\u1015\u103C\u1031\u1005\u102C\u1015\u102D\u102F\u1037\u1005\u101B\u102C \u1019\u101C\u102D\u102F\u1015\u102B)\u104B
+
+<i>Payment powered by myanmyanpay</i>`;
+      const sent = await sendPhoto(env, user.telegram_id, mm.qrImageUrl, autoCaption, {
+        inline_keyboard: [[{ text: "Home", callback_data: "home:menu", style: "primary" }]]
+      });
+      if (sent.ok) return;
+    }
   }
   await setUserState(env, user.telegram_id, { action: "await_topup_slip", amount, method });
   const qrFileId = method === "mmqr" ? settings.mmqr_file_id : settings.kpay_qr_file_id;
@@ -2235,6 +2671,92 @@ ${escHtml(text)}` : ""}
     await sendMessage(env, user.telegram_id, supNote, {
       inline_keyboard: [[{ text: "Home", callback_data: "home:menu", style: "primary" }]]
     });
+    return true;
+  }
+  if (state.action === "warranty_account") {
+    if (!text || text.length < 3) {
+      await sendMessage(
+        env,
+        user.telegram_id,
+        "\u101D\u101A\u103A\u1011\u102C\u1038\u1010\u1032\u1037 Product / Account \u1021\u1001\u103B\u1000\u103A\u1021\u101C\u1000\u103A \u1021\u1015\u103C\u100A\u1037\u103A\u1021\u1005\u102F\u1036\u1000\u102D\u102F \u1005\u102C\u1016\u103C\u1004\u1037\u103A \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:"
+      );
+      return true;
+    }
+    await setUserState(env, user.telegram_id, {
+      action: "warranty_photo",
+      orderId: state.orderId,
+      accountInfo: text.slice(0, 500)
+    });
+    await sendMessage(
+      env,
+      user.telegram_id,
+      `<b>\u{1F6E0} Warranty Claim (2/3)</b>
+
+\u1042\u104B Error \u1010\u1000\u103A\u1014\u1031\u1010\u1032\u1037 <b>Screenshot \u1015\u102F\u1036</b> \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B (\u1015\u102F\u1036\u1019\u1016\u103C\u1005\u103A\u1019\u1014\u1031 \u101C\u102D\u102F\u1021\u1015\u103A\u1015\u102B\u101E\u100A\u103A):`,
+      { inline_keyboard: [[{ text: "Cancel", callback_data: "wty:cancel", style: "danger" }]] }
+    );
+    return true;
+  }
+  if (state.action === "warranty_photo") {
+    if (!photoId) {
+      await sendMessage(
+        env,
+        user.telegram_id,
+        "Error \u1010\u1000\u103A\u1014\u1031\u1010\u1032\u1037 <b>Screenshot \u1015\u102F\u1036</b> \u1000\u102D\u102F Photo \u1021\u1016\u103C\u1005\u103A \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:"
+      );
+      return true;
+    }
+    await setUserState(env, user.telegram_id, {
+      action: "warranty_error",
+      orderId: state.orderId,
+      accountInfo: state.accountInfo,
+      photoFileId: photoId
+    });
+    await sendMessage(
+      env,
+      user.telegram_id,
+      `<b>\u{1F6E0} Warranty Claim (3/3)</b>
+
+\u1043\u104B \u1018\u102C Error \u1016\u103C\u1005\u103A\u1014\u1031\u1010\u102C\u101C\u1032 (\u1025\u1015\u1019\u102C Login \u1019\u101D\u1004\u103A\u1018\u1030\u1038 / Password \u1019\u103E\u102C\u1038\u1014\u1031\u1010\u101A\u103A / Plan \u1015\u103C\u102F\u1010\u103A\u101E\u103D\u102C\u1038\u1010\u101A\u103A) \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:`,
+      { inline_keyboard: [[{ text: "Cancel", callback_data: "wty:cancel", style: "danger" }]] }
+    );
+    return true;
+  }
+  if (state.action === "warranty_error") {
+    if (!text || text.length < 2) {
+      await sendMessage(env, user.telegram_id, "\u1018\u102C Error \u1016\u103C\u1005\u103A\u1014\u1031\u1010\u102C\u101C\u1032 \u1005\u102C\u1016\u103C\u1004\u1037\u103A \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:");
+      return true;
+    }
+    const ord = await env.DB.prepare("SELECT order_no, product_name FROM bot_orders WHERE id = ?").bind(state.orderId).first();
+    await setUserState(env, user.telegram_id, {
+      action: "warranty_confirm",
+      orderId: state.orderId,
+      accountInfo: state.accountInfo,
+      photoFileId: state.photoFileId,
+      errorText: text.slice(0, 500)
+    });
+    const preview = `<b>\u{1F6E0} Warranty Claim \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u102B (\u1021\u1005\u102F\u1036\u1021\u101C\u1004\u103A)</b>
+Order: <code>${escHtml(ord?.order_no || String(state.orderId))}</code>
+Product: <b>${escHtml(ord?.product_name || "")}</b>
+
+<b>1) Account \u1021\u1001\u103B\u1000\u103A\u1021\u101C\u1000\u103A:</b>
+<code>${escHtml(state.accountInfo.slice(0, 280))}</code>
+
+<b>2) Error Screenshot:</b> \u2705 \u1015\u1030\u1038\u1010\u103D\u1032\u1015\u103C\u102E\u1038
+<b>3) Error \u1021\u1000\u103C\u1031\u102C\u1004\u103A\u1038\u1021\u101B\u102C:</b>
+${escHtml(text.slice(0, 280))}
+
+\u1021\u1001\u103B\u1000\u103A\u1021\u101C\u1000\u103A \u1019\u103E\u1014\u103A\u1000\u1014\u103A\u1015\u102B\u1000 <b>Submit</b> \u1014\u103E\u102D\u1015\u103A\u1015\u103C\u102E\u1038 Admin \u1006\u102E \u1015\u102D\u102F\u1037\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u101E\u100A\u103A\u104B`;
+    await sendPhoto(env, user.telegram_id, state.photoFileId, preview.slice(0, 1020), {
+      inline_keyboard: [
+        [{ text: "\u2705 Submit Warranty Claim", callback_data: `wty:submit:${state.orderId}`, style: "success" }],
+        [{ text: "\u274C Cancel", callback_data: "wty:cancel", style: "danger" }]
+      ]
+    });
+    return true;
+  }
+  if (state.action === "warranty_confirm") {
+    await sendMessage(env, user.telegram_id, "\u1021\u1015\u1031\u102B\u103A\u1000 <b>\u2705 Submit Warranty Claim</b> \u1001\u101C\u102F\u1010\u103A\u1000\u102D\u102F \u1014\u103E\u102D\u1015\u103A\u1015\u103C\u102E\u1038 \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B (\u101E\u102D\u102F\u1037) Cancel \u1014\u103E\u102D\u1015\u103A\u1015\u102B\u104B");
     return true;
   }
   return false;
@@ -2603,20 +3125,36 @@ ${turnOn ? "All products enabled." : "All products hidden \u2014 tap any categor
     }
     const perPage = 8;
     const allInCat = await env.DB.prepare(
-      "SELECT * FROM bot_products WHERE category = ? ORDER BY price ASC, id ASC"
+      `SELECT p.*, s.name AS source_name
+       FROM bot_products p
+       LEFT JOIN bot_sources s ON p.source_id = s.id
+       WHERE p.category = ?
+       ORDER BY p.price ASC, p.cost_mmk ASC, p.id ASC`
     ).bind(category).all();
     const total = allInCat.results.length;
     const shownCnt = allInCat.results.filter((p) => p.active === 1 && p.stock > 0).length;
     const offset = Math.max(0, page) * perPage;
     const items = allInCat.results.slice(offset, offset + perPage);
     const hasNext = total > offset + perPage;
+    const shortSup = (s) => {
+      if (!s) return "Manual";
+      const first = s.trim().split(/\s+/)[0] || s.trim();
+      return first.slice(0, 8);
+    };
     const encCat = encodeURIComponent(category);
-    const buttons = items.map((p) => {
+    const compareLines = [];
+    const buttons = items.map((p, idx) => {
       const isShown = p.active === 1 && p.stock > 0;
       const tag = p.active === -1 ? "\u274C" : p.stock <= 0 ? "\u23F3" : "\u2705";
+      const supTag = shortSup(p.source_name);
+      const wtyText = p.warranty ? ` \xB7 ${p.warranty}` : "";
+      compareLines.push(
+        `${offset + idx + 1}. ${tag} <b>[${escHtml(supTag)}]</b> ${escHtml(p.name.slice(0, 42))}
+   Cost ${Math.round(p.cost_mmk).toLocaleString("en-US")} \u2192 <b>${Math.round(p.price).toLocaleString("en-US")} Ks</b> (Stock: ${p.stock}${escHtml(wtyText)})`
+      );
       return [
         {
-          text: `${tag} ${p.name.slice(0, 24)} \xB7 ${Math.round(p.price).toLocaleString("en-US")} Ks`,
+          text: `${tag} [${supTag}] ${p.name.slice(0, 18)} \xB7 ${Math.round(p.price).toLocaleString("en-US")} Ks`,
           callback_data: `adm:ptog:${p.id}:${encCat}:${page}`,
           style: isShown ? "success" : "danger"
         }
@@ -2634,13 +3172,15 @@ ${turnOn ? "All products enabled." : "All products hidden \u2014 tap any categor
       { text: "All Categories", callback_data: "adm:prods:0", style: "primary" },
       { text: "Admin Panel", callback_data: "adm:home", style: "primary" }
     ]);
+    const headerText = `<b>${escHtml(category)}</b> (${shownCnt}/${total} Shown \xB7 Page ${page + 1})
+<i>\u1008\u1031\u1038\u1021\u1014\u100A\u103A\u1038\u1006\u102F\u1036\u1038\u1019\u103E \u1021\u1019\u103B\u102C\u1038\u1006\u102F\u1036\u1038 \u1005\u102E\u1011\u102C\u1038\u101E\u100A\u103A (\u2705 \u1006\u102D\u102F\u1004\u103A\u101B\u103E\u1031\u1037\u1015\u103C \xB7 \u274C \u1002\u102D\u102F\u1012\u1031\u102B\u1004\u103A)</i>
+
+` + compareLines.join("\n");
     await editMessageText(
       env,
       admin.telegram_id,
       msgId,
-      `<b>${escHtml(category)}</b> (${shownCnt}/${total} Shown \xB7 Page ${page + 1})
-
-\u2705 = \u1006\u102D\u102F\u1004\u103A\u1019\u103E\u102C\u1015\u103C \xB7 \u274C = \u1016\u103B\u1031\u102C\u1000\u103A\u1011\u102C\u1038 (\u1014\u103E\u102D\u1015\u103A\u1015\u103C\u102E\u1038 \u1021\u1016\u103D\u1004\u1037\u103A/\u1021\u1015\u102D\u1010\u103A \u101C\u102F\u1015\u103A\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A)`,
+      headerText.slice(0, 4e3),
       { inline_keyboard: buttons }
     );
     return true;
@@ -2743,7 +3283,9 @@ ProdSeller (<code>psk_...</code>), Canboso (<code>tgb_...</code>), \u101E\u102D\
     const res = await syncSupplierSource(env, src);
     invalidateProductsCache();
     const summary = res.ok ? `<b>Synced: ${escHtml(src.name)}</b>
-Total: ${res.total} \xB7 New: ${res.created} \xB7 Updated: ${res.updated} \xB7 Skipped: ${res.skipped}` : `<b>Sync Failed (${escHtml(src.name)})</b>
+Total: ${res.total} \xB7 New: ${res.created} \xB7 Updated: ${res.updated} \xB7 Saved (Unchanged): ${res.skipped}` + (res.created > 0 ? `
+
+<i>Product \u1021\u101E\u1005\u103A\u1019\u103B\u102C\u1038\u1000\u102D\u102F \u1002\u102D\u102F\u1012\u1031\u102B\u1004\u103A (Hidden) \u1011\u1032 \u1011\u100A\u1037\u103A\u1011\u102C\u1038\u1015\u102B\u101E\u100A\u103A \u2014 /admin \u2192 Products \u1019\u103E \u1008\u1031\u1038\u101A\u103E\u1009\u103A\u1015\u103C\u102E\u1038 \u2705 \u101B\u103D\u1031\u1038\u1016\u103D\u1004\u1037\u103A\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u101E\u100A\u103A\u104B</i>` : "") : `<b>Sync Failed (${escHtml(src.name)})</b>
 <code>${escHtml(res.error)}</code>`;
     await sendMessage(env, admin.telegram_id, summary, {
       inline_keyboard: [[{ text: "Back", callback_data: "adm:sources", style: "primary" }]]
@@ -2798,7 +3340,9 @@ KPay QR: ${curSettings.kpay_qr_file_id ? "Set" : "Not set"}
 
 <b>MMQR:</b> ${mmqrOn ? "\u{1F7E2} ON" : "\u{1F534} OFF"}
 Name: ${escHtml(curSettings.mmqr_name || "-")}
-MMQR Image: ${curSettings.mmqr_file_id ? "Set" : "Not set"}`;
+MMQR Image: ${curSettings.mmqr_file_id ? "Set" : "Not set"}
+Auto MMQR (MyanMyanPay): ${isMmPayConfigured(env) ? isMmPaySandbox(env) ? "\u{1F7E1} Connected (Sandbox)" : "\u{1F7E2} Connected (Live)" : "\u26AA Manual (Add Secrets)"}` + (isMmPayConfigured(env) ? `
+Webhook: <code>${escHtml(getMmPayCallbackUrl())}</code>` : "");
     await editMessageText(env, admin.telegram_id, msgId, text, {
       inline_keyboard: [
         [
@@ -2910,6 +3454,62 @@ AI Help: ${aiOn ? "ON" : "OFF"}`;
     await showAdminHome(env, admin.telegram_id, msgId);
     return true;
   }
+  if (data.startsWith("adm:wty:rep:")) {
+    const oid = Number(data.split(":")[3]);
+    const ord = await env.DB.prepare("SELECT * FROM bot_orders WHERE id = ?").bind(oid).first();
+    if (!ord) return true;
+    await setUserState(env, admin.telegram_id, { action: "admin_warranty_replace", orderId: ord.id });
+    await sendMessage(
+      env,
+      admin.telegram_id,
+      `<b>\u{1F501} Warranty Replace \u2014 ${escHtml(ord.order_no)}</b>
+Product: ${escHtml(ord.product_name)}
+
+\u1021\u1005\u102C\u1038\u1011\u102D\u102F\u1038\u1015\u1031\u1038\u1019\u101A\u1037\u103A Account / Key \u1021\u101E\u1005\u103A Paste \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:`,
+      { inline_keyboard: [[{ text: "Cancel", callback_data: "adm:home", style: "danger" }]] }
+    );
+    return true;
+  }
+  if (data.startsWith("adm:wty:ref:")) {
+    const oid = Number(data.split(":")[3]);
+    const ord = await env.DB.prepare("SELECT * FROM bot_orders WHERE id = ?").bind(oid).first();
+    if (!ord) return true;
+    if (ord.status === "refunded") {
+      await sendMessage(env, admin.telegram_id, `${ord.order_no} Refund \u1015\u1031\u1038\u1015\u103C\u102E\u1038\u101E\u102C\u1038\u1015\u102B\u104B`);
+      return true;
+    }
+    await Promise.all([
+      env.DB.prepare("UPDATE bot_orders SET status = 'refunded', updated_at = ? WHERE id = ?").bind(nowSec(), ord.id).run(),
+      addBalance(env, ord.telegram_id, ord.total_amount)
+    ]);
+    await Promise.all([
+      sendMessage(
+        env,
+        ord.telegram_id,
+        `<b>\u{1F4B8} Warranty Refund Completed</b>
+Order: <code>${escHtml(ord.order_no)}</code>
+Product: ${escHtml(ord.product_name)}
+Refunded to Wallet: <b>+${fmtMmk(ord.total_amount)}</b>
+
+Wallet \u101C\u1000\u103A\u1000\u103B\u1014\u103A\u1004\u103D\u1031\u1016\u103C\u1004\u1037\u103A \u1015\u103C\u1014\u103A\u101C\u100A\u103A\u101D\u101A\u103A\u101A\u1030\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u101E\u100A\u103A\u104B`,
+        { inline_keyboard: [[{ text: "\u{1F6CD} \u101D\u101A\u103A\u101A\u1030\u101B\u1014\u103A", callback_data: "shop:cats", style: "primary" }]] }
+      ),
+      sendMessage(
+        env,
+        admin.telegram_id,
+        `Refunded <b>${fmtMmk(ord.total_amount)}</b> to <code>${ord.telegram_id}</code> (${escHtml(ord.order_no)})`
+      )
+    ]);
+    return true;
+  }
+  if (data.startsWith("adm:wty:rej:")) {
+    const oid = Number(data.split(":")[3]);
+    await setUserState(env, admin.telegram_id, { action: "admin_warranty_reject", orderId: oid });
+    await sendMessage(env, admin.telegram_id, "Warranty Claim \u1004\u103C\u1004\u103A\u1038\u1015\u101A\u103A\u101B\u1010\u1032\u1037 \u1021\u1000\u103C\u1031\u102C\u1004\u103A\u1038\u1021\u101B\u1004\u103A\u1038 \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B:", {
+      inline_keyboard: [[{ text: "Cancel", callback_data: "adm:home", style: "danger" }]]
+    });
+    return true;
+  }
   if (data === "adm:broadcast") {
     await setUserState(env, admin.telegram_id, { action: "admin_broadcast" });
     await sendMessage(env, admin.telegram_id, "Customer \u1021\u102C\u1038\u101C\u102F\u1036\u1038\u1006\u102E \u1015\u102D\u102F\u1037\u1019\u101A\u1037\u103A \u1005\u102C \u101E\u102D\u102F\u1037\u1019\u101F\u102F\u1010\u103A \u1015\u102F\u1036 \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:", {
@@ -2922,6 +3522,46 @@ AI Help: ${aiOn ? "ON" : "OFF"}`;
 async function handleAdminStateMessage(env, msg, admin, state) {
   const text = (msg.text || msg.caption || "").trim();
   const photoId = msg.photo?.length ? msg.photo[msg.photo.length - 1].file_id : void 0;
+  if (state.action === "admin_warranty_replace") {
+    const ord = await env.DB.prepare("SELECT * FROM bot_orders WHERE id = ?").bind(state.orderId).first();
+    await setUserState(env, admin.telegram_id, null);
+    if (!ord || !text) return true;
+    await env.DB.prepare("UPDATE bot_orders SET delivered_key = ?, updated_at = ? WHERE id = ?").bind(text, nowSec(), ord.id).run();
+    await Promise.all([
+      sendMessage(
+        env,
+        ord.telegram_id,
+        `<b>\u{1F501} Warranty Replacement Delivered</b>
+Order: <code>${escHtml(ord.order_no)}</code>
+Product: ${escHtml(ord.product_name)}
+
+<b>New Account / Key:</b>
+<code>${escHtml(text)}</code>`,
+        { inline_keyboard: [[{ text: "My Orders", callback_data: "orders:list:0", style: "primary" }]] }
+      ),
+      sendMessage(env, admin.telegram_id, `Replacement sent for <code>${escHtml(ord.order_no)}</code>`)
+    ]);
+    return true;
+  }
+  if (state.action === "admin_warranty_reject") {
+    const ord = await env.DB.prepare("SELECT * FROM bot_orders WHERE id = ?").bind(state.orderId).first();
+    await setUserState(env, admin.telegram_id, null);
+    if (!ord) return true;
+    const reason = text || "Warranty \u1005\u100A\u103A\u1038\u1000\u1019\u103A\u1038\u1001\u103B\u1000\u103A\u1014\u103E\u1004\u1037\u103A \u1019\u1000\u102D\u102F\u1000\u103A\u100A\u102E\u1015\u102B\u104B";
+    await Promise.all([
+      sendMessage(
+        env,
+        ord.telegram_id,
+        `<b>Warranty Claim Update</b>
+Order: <code>${escHtml(ord.order_no)}</code>
+Status: <b>Rejected</b>
+Reason: ${escHtml(reason)}`,
+        { inline_keyboard: [[{ text: "\u{1F4AC} Support", callback_data: "sup:live", style: "success" }]] }
+      ),
+      sendMessage(env, admin.telegram_id, `Warranty claim rejected (${escHtml(ord.order_no)})`)
+    ]);
+    return true;
+  }
   if (state.action === "admin_deliver_key") {
     const order = await env.DB.prepare("SELECT * FROM bot_orders WHERE id = ?").bind(state.orderId).first();
     await setUserState(env, admin.telegram_id, null);
@@ -3293,6 +3933,10 @@ async function processUpdate(env, update) {
 var index_default = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    setWorkerOrigin(url.origin);
+    if ((url.pathname === "/webhooks/mmpay" || url.pathname === "/webhooks/mmpay-callback") && request.method === "POST") {
+      return handleMmPayWebhook(request, env);
+    }
     if (url.pathname === "/health") {
       return Response.json({ ok: true, bot: "tmtech-telegram-bot" });
     }
