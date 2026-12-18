@@ -2542,7 +2542,7 @@ async function askAiShoppingConcierge(env, userQuestion, storeName, adminUsernam
   }
   const systemPrompt = [
     `You are the intelligent, friendly, conversational AI Assistant for "${storeName}" (TM-Tech Digital Store), a Myanmar digital accounts & AI subscriptions shop inside Telegram. Chat naturally like Gemini, ChatGPT, or Claude \u2014 warm, clear, thorough yet concise, and directly answering anything the customer asks about the store, products, comparisons, pricing, how to buy/pay/top-up, warranty, login/2FA setup, order status, or digital tools advice.`,
-    `Language: Reply in natural, fluent Burmese (Myanmar language) when the user writes in Burmese, or English if they write in English. Remember previous messages in this conversation naturally.`,
+    `Language & Tone: Reply in smooth, natural everyday Burmese (spoken polite Myanmar style like a knowledgeable friend \u2014 avoid stiff textbook/translated Burmese). If the user writes in English, reply in English. Always finish your sentences completely and remember previous turns naturally.`,
     `Store Info & Rules:
 - Store: ${storeName} | Admin: ${adminHandle} | Status: ${isOffline ? "Admin currently Offline (Auto-online 09:00 AM MMT; orders can still be placed 24/7)" : "Admin Online (Hours: 09:00 AM \u2013 12:30 AM MMT)"}
 - Payments: MyanMyanPay Auto MMQR (instant auto-verified), KBZPay / WavePay manual slip, In-Bot Wallet (1-tap instant checkout), and Split Payment (Wallet + KBZPay/MMQR).
@@ -2565,93 +2565,24 @@ ${catalogLines}`,
     { role: "user", content: userQuestion.slice(0, 800) }
   ];
   const models = [
+    "@cf/aisingapore/gemma-sea-lion-v4-27b-it",
     "@cf/google/gemma-3-12b-it",
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "@cf/meta/llama-3.1-8b-instruct"
   ];
   let rawReply = "";
-  if (streamChatId) {
-    for (const model of models) {
-      if (rawReply) break;
-      try {
-        const streamOut = await env.AI.run(model, {
-          messages: chatMessages,
-          max_tokens: 550,
-          stream: true
-        });
-        if (streamOut && typeof streamOut.getReader === "function") {
-          const reader = streamOut.getReader();
-          const decoder = new TextDecoder();
-          const draftId = Math.max(1, Math.floor(Date.now() % 1e9));
-          await clearAiStreamStop(streamChatId, draftId);
-          let acc = "";
-          let buf = "";
-          let lastFlush = 0;
-          let stoppedByUser = false;
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            const lines = buf.split("\n");
-            buf = lines.pop() || "";
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed.startsWith("data:")) continue;
-              const payload = trimmed.slice(5).trim();
-              if (!payload || payload === "[DONE]") continue;
-              try {
-                const parsed = JSON.parse(payload);
-                const chunk = parsed.response ?? parsed.choices?.[0]?.delta?.content ?? "";
-                if (chunk) acc += chunk;
-              } catch {
-              }
-            }
-            const nowMs = Date.now();
-            const previewText = acc.replace(/\n?RECOMMEND_IDS:.*$/is, "").trim();
-            if (previewText && nowMs - lastFlush >= 380) {
-              lastFlush = nowMs;
-              if (await isAiStreamStopped(streamChatId, draftId)) {
-                stoppedByUser = true;
-                try {
-                  await reader.cancel();
-                } catch {
-                }
-                break;
-              }
-              void sendMessageDraft(env, streamChatId, draftId, escHtml(previewText), true);
-            }
-          }
-          if (stoppedByUser) {
-            await clearAiStreamStop(streamChatId, draftId);
-            const partial = acc.replace(/\n?RECOMMEND_IDS:.*$/is, "").trim();
-            const finalStopped = partial ? `${partial}
-
-\u23F9 (AI \u1016\u103C\u1031\u1000\u103C\u102C\u1038\u1019\u103E\u102F\u1000\u102D\u102F \u101B\u1015\u103A\u1010\u1014\u1037\u103A\u101C\u102D\u102F\u1000\u103A\u1015\u102B\u1015\u103C\u102E)` : "\u23F9 AI \u1016\u103C\u1031\u1000\u103C\u102C\u1038\u1019\u103E\u102F\u1000\u102D\u102F \u101B\u1015\u103A\u1010\u1014\u1037\u103A\u101C\u102D\u102F\u1000\u103A\u1015\u102B\u1015\u103C\u102E\u104B";
-            await sendMessageDraft(env, streamChatId, draftId, escHtml(finalStopped), false);
-            return { answer: finalStopped, recommended: [] };
-          }
-          if (acc.trim()) {
-            rawReply = acc.trim();
-            const cleanPreview = rawReply.replace(/\n?RECOMMEND_IDS:.*$/is, "").trim();
-            await sendMessageDraft(env, streamChatId, draftId, escHtml(cleanPreview), false);
-          }
-        }
-      } catch {
-      }
-    }
-  }
-  if (!rawReply) {
-    for (const model of models) {
-      if (rawReply) break;
-      try {
-        const out = await env.AI.run(model, {
-          messages: chatMessages,
-          max_tokens: 550
-        });
-        rawReply = (out?.response ?? out?.choices?.[0]?.message?.content ?? "").trim();
-      } catch (err) {
-        console.error("Workers AI error:", model, err);
-      }
+  for (const model of models) {
+    if (rawReply) break;
+    try {
+      const out = await env.AI.run(model, {
+        messages: chatMessages,
+        max_tokens: 1200,
+        temperature: 0.6
+      });
+      const textOut = (out?.response ?? out?.choices?.[0]?.message?.content ?? "").trim();
+      if (textOut) rawReply = textOut;
+    } catch (err) {
+      console.error("Workers AI error:", model, err);
     }
   }
   if (!rawReply) {
