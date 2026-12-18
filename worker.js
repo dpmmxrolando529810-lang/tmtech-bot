@@ -100,140 +100,6 @@ async function deleteMessage(env, chatId, messageId) {
   await tgCall(env, "deleteMessage", { chat_id: chatId, message_id: messageId });
 }
 
-// src/db.ts
-var settingsCache = null;
-var productsCache = null;
-var userCache = /* @__PURE__ */ new Map();
-function invalidateProductsCache() {
-  productsCache = null;
-}
-async function getActiveProducts(env, forceFresh = false) {
-  const now = Date.now();
-  if (!forceFresh && productsCache && productsCache.exp > now) {
-    return productsCache.data;
-  }
-  const rows = await env.DB.prepare(
-    "SELECT * FROM bot_products WHERE active = 1 AND stock > 0 ORDER BY category ASC, price ASC"
-  ).all();
-  productsCache = { data: rows.results, exp: now + 6e4 };
-  return rows.results;
-}
-async function getUserFast(env, tgUser, forceWrite = false) {
-  const nowMs = Date.now();
-  if (!forceWrite) {
-    const cached = userCache.get(tgUser.id);
-    if (cached && cached.exp > nowMs) return cached.data;
-  }
-  const now = nowSec();
-  let row = null;
-  if (!forceWrite) {
-    row = await env.DB.prepare("SELECT * FROM bot_users WHERE telegram_id = ?").bind(tgUser.id).first();
-  }
-  if (!row || forceWrite) {
-    row = await env.DB.prepare(
-      `INSERT INTO bot_users (telegram_id, username, first_name, balance, state, banned, created_at, updated_at)
-       VALUES (?, ?, ?, 0, NULL, 0, ?, ?)
-       ON CONFLICT(telegram_id) DO UPDATE SET
-         username = excluded.username,
-         first_name = excluded.first_name,
-         updated_at = excluded.updated_at
-       RETURNING *`
-    ).bind(tgUser.id, tgUser.username ?? null, tgUser.first_name ?? null, now, now).first();
-  }
-  const finalUser = row ?? {
-    telegram_id: tgUser.id,
-    username: tgUser.username ?? null,
-    first_name: tgUser.first_name ?? null,
-    balance: 0,
-    state: null,
-    banned: 0,
-    created_at: now,
-    updated_at: now
-  };
-  userCache.set(tgUser.id, { data: finalUser, exp: nowMs + 15e3 });
-  return finalUser;
-}
-function parseUserState(raw) {
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-async function setUserState(env, telegramId, state) {
-  const raw = state ? JSON.stringify(state) : null;
-  await env.DB.prepare("UPDATE bot_users SET state = ?, updated_at = ? WHERE telegram_id = ?").bind(raw, nowSec(), telegramId).run();
-  const cached = userCache.get(telegramId);
-  if (cached) cached.data = { ...cached.data, state: raw };
-}
-async function getSettings(env, forceFresh = false) {
-  const now = Date.now();
-  if (!forceFresh && settingsCache && settingsCache.exp > now) {
-    return settingsCache.data;
-  }
-  const rows = await env.DB.prepare("SELECT key, value FROM bot_settings").all();
-  const map = {};
-  for (const r of rows.results) map[r.key] = r.value;
-  settingsCache = { data: map, exp: now + 6e4 };
-  return map;
-}
-async function setSetting(env, key, value) {
-  await env.DB.prepare(
-    "INSERT INTO bot_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-  ).bind(key, value).run();
-  if (settingsCache) settingsCache.data[key] = value;
-}
-async function isDuplicateTxnRef(env, rawRef) {
-  const ref = rawRef.trim().toUpperCase();
-  if (ref.length < 4) return false;
-  const [inOrders, inTopups] = await Promise.all([
-    env.DB.prepare(
-      "SELECT id FROM bot_orders WHERE UPPER(txn_ref) = ? AND status NOT IN ('rejected', 'cancelled') LIMIT 1"
-    ).bind(ref).first(),
-    env.DB.prepare(
-      "SELECT id FROM bot_topups WHERE UPPER(txn_ref) = ? AND status != 'rejected' LIMIT 1"
-    ).bind(ref).first()
-  ]);
-  return Boolean(inOrders || inTopups);
-}
-async function atomicDeductBalance(env, telegramId, amount) {
-  if (amount <= 0) return true;
-  const res = await env.DB.prepare(
-    "UPDATE bot_users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ? AND balance >= ?"
-  ).bind(amount, nowSec(), telegramId, amount).run();
-  userCache.delete(telegramId);
-  return (res.meta?.changes ?? 0) > 0;
-}
-async function addBalance(env, telegramId, amount) {
-  if (amount <= 0) return;
-  await env.DB.prepare("UPDATE bot_users SET balance = balance + ?, updated_at = ? WHERE telegram_id = ?").bind(amount, nowSec(), telegramId).run();
-  userCache.delete(telegramId);
-}
-async function popStockKeys(env, productId, qty, orderId) {
-  const rows = await env.DB.prepare(
-    "SELECT id, key_text FROM bot_stock_keys WHERE product_id = ? AND used = 0 ORDER BY id ASC LIMIT ?"
-  ).bind(productId, qty).all();
-  if (rows.results.length < qty) return null;
-  const ids = rows.results.map((r) => r.id);
-  const placeholders = ids.map(() => "?").join(",");
-  await env.DB.prepare(
-    `UPDATE bot_stock_keys SET used = 1, order_id = ? WHERE id IN (${placeholders})`
-  ).bind(orderId, ...ids).run();
-  const remaining = await env.DB.prepare(
-    "SELECT COUNT(*) AS cnt FROM bot_stock_keys WHERE product_id = ? AND used = 0"
-  ).bind(productId).first();
-  await env.DB.prepare("UPDATE bot_products SET stock = ?, updated_at = ? WHERE id = ?").bind(remaining?.cnt ?? 0, nowSec(), productId).run();
-  invalidateProductsCache();
-  return rows.results.map((r) => r.key_text);
-}
-async function runCleanupCron(env) {
-  const now = nowSec();
-  await env.DB.prepare(
-    "UPDATE bot_orders SET status = 'cancelled', updated_at = ? WHERE status = 'pending_payment' AND created_at < ?"
-  ).bind(now, now - 1800).run();
-}
-
 // src/supplier.ts
 var BRAND_RULES = [
   ["ChatGPT", /\b(chatgpt|gpt|openai|sora|codex)\b/i],
@@ -1017,8 +883,10 @@ async function syncSupplierSource(env, source, docsUrl) {
   }
   const existing = await env.DB.prepare("SELECT * FROM bot_products WHERE source_id = ?").bind(source.id).all();
   const existingMap = /* @__PURE__ */ new Map();
+  const existingNameMap = /* @__PURE__ */ new Map();
   for (const row of existing.results) {
     if (row.external_id) existingMap.set(row.external_id, row);
+    existingNameMap.set(row.name.trim().toLowerCase(), row);
   }
   const now = nowSec();
   let created = 0;
@@ -1059,9 +927,14 @@ async function syncSupplierSource(env, source, docsUrl) {
     const description = pickStr(it, ["description", "desc", "details", "short_description", "info"]);
     const usageGuide = pickStr(it, ["usage_guide", "instructions", "guide", "how_to_use", "note", "tutorial"]);
     const warranty = extractSupplierWarranty(it, name, description);
-    const prev = existingMap.get(extId);
-    if (prev) existingMap.delete(extId);
+    const normName = name.trim().toLowerCase();
+    const prev = existingMap.get(extId) || existingNameMap.get(normName);
+    if (prev) {
+      if (prev.external_id) existingMap.delete(prev.external_id);
+      existingNameMap.delete(prev.name.trim().toLowerCase());
+    }
     const isActive = prev?.active === -1 ? -1 : stock > 0 && rawPrice > 0 ? 1 : 0;
+    const finalDesc = prev?.description && /[\u1000-\u109F]/.test(prev.description) ? prev.description : description;
     if (!prev) {
       stmts.push(
         env.DB.prepare(
@@ -1087,7 +960,7 @@ async function syncSupplierSource(env, source, docsUrl) {
       );
       created++;
     } else {
-      const changed = prev.name !== name || prev.category !== category || prev.price !== sellPrice || prev.cost_mmk !== costMmk || prev.stock !== stock || prev.active !== isActive || prev.warranty !== warranty || prev.description !== description || prev.usage_guide !== usageGuide;
+      const changed = prev.name !== name || prev.category !== category || prev.price !== sellPrice || prev.cost_mmk !== costMmk || prev.stock !== stock || prev.active !== isActive || prev.warranty !== warranty || prev.description !== finalDesc || prev.usage_guide !== usageGuide || prev.external_id !== extId;
       if (!changed) {
         skipped++;
         continue;
@@ -1095,9 +968,10 @@ async function syncSupplierSource(env, source, docsUrl) {
       stmts.push(
         env.DB.prepare(
           `UPDATE bot_products
-           SET category = ?, name = ?, price = ?, cost_mmk = ?, source_price_usd = ?, stock = ?, active = ?, warranty = ?, description = ?, usage_guide = ?, updated_at = ?
+           SET external_id = ?, category = ?, name = ?, price = ?, cost_mmk = ?, source_price_usd = ?, stock = ?, active = ?, warranty = ?, description = ?, usage_guide = ?, updated_at = ?
            WHERE id = ?`
         ).bind(
+          extId,
           category,
           name,
           sellPrice,
@@ -1106,7 +980,7 @@ async function syncSupplierSource(env, source, docsUrl) {
           stock,
           isActive,
           warranty,
-          description,
+          finalDesc,
           usageGuide,
           now,
           prev.id
@@ -1132,6 +1006,7 @@ async function syncSupplierSource(env, source, docsUrl) {
   await env.DB.prepare(
     "UPDATE bot_sources SET last_synced_at = ?, base_url = ?, auth_header = ? WHERE id = ?"
   ).bind(now, fetched.resolvedUrl || source.base_url, fetched.resolvedAuth || source.auth_header, source.id).run();
+  await dedupeSourcesAndProducts(env);
   return { ok: true, total: items.length, created, updated, skipped };
 }
 async function repriceAllByFx(env, fxRate, profitMmk) {
@@ -1164,13 +1039,60 @@ async function syncAllActiveSuppliers(env) {
     }
   }
 }
+async function dedupeSourcesAndProducts(env) {
+  const dupSources = await env.DB.prepare(
+    `SELECT id FROM bot_sources
+     WHERE api_key != '' AND id NOT IN (
+       SELECT MAX(id) FROM bot_sources WHERE api_key != '' GROUP BY api_key
+     )`
+  ).all();
+  for (const ds of dupSources.results) {
+    await env.DB.prepare(
+      "DELETE FROM bot_products WHERE source_id = ? AND id NOT IN (SELECT DISTINCT product_id FROM bot_orders)"
+    ).bind(ds.id).run();
+    await env.DB.prepare("UPDATE bot_products SET active = -1 WHERE source_id = ?").bind(ds.id).run();
+    await env.DB.prepare("DELETE FROM bot_sources WHERE id = ?").bind(ds.id).run();
+  }
+  const allRows = await env.DB.prepare(
+    "SELECT id, name, external_id, updated_at, active FROM bot_products ORDER BY id DESC"
+  ).all();
+  const bestByName = /* @__PURE__ */ new Map();
+  const toRemove = [];
+  for (const r of allRows.results) {
+    const key = r.name.trim().toLowerCase().replace(/\s+/g, " ");
+    const cur = bestByName.get(key);
+    if (!cur) {
+      bestByName.set(key, r);
+      continue;
+    }
+    const rReal = Boolean(r.external_id && !r.external_id.startsWith("item_"));
+    const cReal = Boolean(cur.external_id && !cur.external_id.startsWith("item_"));
+    if (rReal && !cReal) {
+      toRemove.push(cur.id);
+      bestByName.set(key, r);
+    } else {
+      toRemove.push(r.id);
+    }
+  }
+  if (toRemove.length) {
+    const ordered = await env.DB.prepare("SELECT DISTINCT product_id FROM bot_orders").all();
+    const orderedSet = new Set(ordered.results.map((x) => x.product_id));
+    const stmts = [];
+    for (const id of toRemove) {
+      if (orderedSet.has(id)) {
+        stmts.push(env.DB.prepare("UPDATE bot_products SET active = -1 WHERE id = ?").bind(id));
+      } else {
+        stmts.push(env.DB.prepare("DELETE FROM bot_products WHERE id = ?").bind(id));
+      }
+    }
+    for (let i = 0; i < stmts.length; i += 50) {
+      await env.DB.batch(stmts.slice(i, i + 50));
+    }
+  }
+  return toRemove.length;
+}
 async function recategorizeAllProducts(env) {
-  await env.DB.prepare(
-    `DELETE FROM bot_products
-     WHERE id NOT IN (
-       SELECT MAX(id) FROM bot_products GROUP BY LOWER(TRIM(name)), price
-     ) AND id NOT IN (SELECT DISTINCT product_id FROM bot_orders)`
-  ).run();
+  await dedupeSourcesAndProducts(env);
   const rows = await env.DB.prepare("SELECT id, name, category FROM bot_products").all();
   const now = nowSec();
   const stmts = [];
@@ -1190,6 +1112,181 @@ async function recategorizeAllProducts(env) {
     await env.DB.batch(stmts.slice(i, i + 50));
   }
   return stmts.length;
+}
+async function translateDescriptionToBurmese(env, productId, rawDesc) {
+  const clean = rawDesc.trim();
+  if (!clean) return "";
+  if (/[\u1000-\u109F]/.test(clean)) return clean;
+  if (!env.AI) return clean;
+  try {
+    const res = await env.AI.run("@cf/meta/llama-3.1-8b-instruct-fast", {
+      messages: [
+        {
+          role: "system",
+          content: "Translate this digital product description into natural, clear, concise Burmese (Myanmar) for a Myanmar Telegram shop. Keep product names, URLs, numbers, durations, and login format terms (email, password, 2FA, link, QR code) accurate. Use clean bullet points. Output ONLY the Burmese translation with no extra intro or explanation."
+        },
+        { role: "user", content: clean.slice(0, 900) }
+      ],
+      max_tokens: 420
+    });
+    const translated = (res?.response || "").trim();
+    if (translated && /[\u1000-\u109F]/.test(translated)) {
+      await env.DB.prepare("UPDATE bot_products SET description = ?, updated_at = ? WHERE id = ?").bind(translated, nowSec(), productId).run();
+      return translated;
+    }
+  } catch {
+  }
+  return clean;
+}
+
+// src/db.ts
+var settingsCache = null;
+var productsCache = null;
+var didAutoDedupe = false;
+var userCache = /* @__PURE__ */ new Map();
+function invalidateProductsCache() {
+  productsCache = null;
+}
+async function getActiveProducts(env, forceFresh = false) {
+  const now = Date.now();
+  if (!forceFresh && productsCache && productsCache.exp > now) {
+    return productsCache.data;
+  }
+  if (!didAutoDedupe) {
+    didAutoDedupe = true;
+    try {
+      await dedupeSourcesAndProducts(env);
+    } catch {
+    }
+  }
+  const rows = await env.DB.prepare(
+    "SELECT * FROM bot_products WHERE active = 1 AND stock > 0 ORDER BY category ASC, price ASC"
+  ).all();
+  const seen = /* @__PURE__ */ new Set();
+  const unique = [];
+  for (const r of rows.results) {
+    const k = r.name.trim().toLowerCase().replace(/\s+/g, " ");
+    if (seen.has(k)) continue;
+    seen.add(k);
+    unique.push(r);
+  }
+  productsCache = { data: unique, exp: now + 6e4 };
+  return unique;
+}
+async function getUserFast(env, tgUser, forceWrite = false) {
+  const nowMs = Date.now();
+  if (!forceWrite) {
+    const cached = userCache.get(tgUser.id);
+    if (cached && cached.exp > nowMs) return cached.data;
+  }
+  const now = nowSec();
+  let row = null;
+  if (!forceWrite) {
+    row = await env.DB.prepare("SELECT * FROM bot_users WHERE telegram_id = ?").bind(tgUser.id).first();
+  }
+  if (!row || forceWrite) {
+    row = await env.DB.prepare(
+      `INSERT INTO bot_users (telegram_id, username, first_name, balance, state, banned, created_at, updated_at)
+       VALUES (?, ?, ?, 0, NULL, 0, ?, ?)
+       ON CONFLICT(telegram_id) DO UPDATE SET
+         username = excluded.username,
+         first_name = excluded.first_name,
+         updated_at = excluded.updated_at
+       RETURNING *`
+    ).bind(tgUser.id, tgUser.username ?? null, tgUser.first_name ?? null, now, now).first();
+  }
+  const finalUser = row ?? {
+    telegram_id: tgUser.id,
+    username: tgUser.username ?? null,
+    first_name: tgUser.first_name ?? null,
+    balance: 0,
+    state: null,
+    banned: 0,
+    created_at: now,
+    updated_at: now
+  };
+  userCache.set(tgUser.id, { data: finalUser, exp: nowMs + 15e3 });
+  return finalUser;
+}
+function parseUserState(raw) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+async function setUserState(env, telegramId, state) {
+  const raw = state ? JSON.stringify(state) : null;
+  await env.DB.prepare("UPDATE bot_users SET state = ?, updated_at = ? WHERE telegram_id = ?").bind(raw, nowSec(), telegramId).run();
+  const cached = userCache.get(telegramId);
+  if (cached) cached.data = { ...cached.data, state: raw };
+}
+async function getSettings(env, forceFresh = false) {
+  const now = Date.now();
+  if (!forceFresh && settingsCache && settingsCache.exp > now) {
+    return settingsCache.data;
+  }
+  const rows = await env.DB.prepare("SELECT key, value FROM bot_settings").all();
+  const map = {};
+  for (const r of rows.results) map[r.key] = r.value;
+  settingsCache = { data: map, exp: now + 6e4 };
+  return map;
+}
+async function setSetting(env, key, value) {
+  await env.DB.prepare(
+    "INSERT INTO bot_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  ).bind(key, value).run();
+  if (settingsCache) settingsCache.data[key] = value;
+}
+async function isDuplicateTxnRef(env, rawRef) {
+  const ref = rawRef.trim().toUpperCase();
+  if (ref.length < 4) return false;
+  const [inOrders, inTopups] = await Promise.all([
+    env.DB.prepare(
+      "SELECT id FROM bot_orders WHERE UPPER(txn_ref) = ? AND status NOT IN ('rejected', 'cancelled') LIMIT 1"
+    ).bind(ref).first(),
+    env.DB.prepare(
+      "SELECT id FROM bot_topups WHERE UPPER(txn_ref) = ? AND status != 'rejected' LIMIT 1"
+    ).bind(ref).first()
+  ]);
+  return Boolean(inOrders || inTopups);
+}
+async function atomicDeductBalance(env, telegramId, amount) {
+  if (amount <= 0) return true;
+  const res = await env.DB.prepare(
+    "UPDATE bot_users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ? AND balance >= ?"
+  ).bind(amount, nowSec(), telegramId, amount).run();
+  userCache.delete(telegramId);
+  return (res.meta?.changes ?? 0) > 0;
+}
+async function addBalance(env, telegramId, amount) {
+  if (amount <= 0) return;
+  await env.DB.prepare("UPDATE bot_users SET balance = balance + ?, updated_at = ? WHERE telegram_id = ?").bind(amount, nowSec(), telegramId).run();
+  userCache.delete(telegramId);
+}
+async function popStockKeys(env, productId, qty, orderId) {
+  const rows = await env.DB.prepare(
+    "SELECT id, key_text FROM bot_stock_keys WHERE product_id = ? AND used = 0 ORDER BY id ASC LIMIT ?"
+  ).bind(productId, qty).all();
+  if (rows.results.length < qty) return null;
+  const ids = rows.results.map((r) => r.id);
+  const placeholders = ids.map(() => "?").join(",");
+  await env.DB.prepare(
+    `UPDATE bot_stock_keys SET used = 1, order_id = ? WHERE id IN (${placeholders})`
+  ).bind(orderId, ...ids).run();
+  const remaining = await env.DB.prepare(
+    "SELECT COUNT(*) AS cnt FROM bot_stock_keys WHERE product_id = ? AND used = 0"
+  ).bind(productId).first();
+  await env.DB.prepare("UPDATE bot_products SET stock = ?, updated_at = ? WHERE id = ?").bind(remaining?.cnt ?? 0, nowSec(), productId).run();
+  invalidateProductsCache();
+  return rows.results.map((r) => r.key_text);
+}
+async function runCleanupCron(env) {
+  const now = nowSec();
+  await env.DB.prepare(
+    "UPDATE bot_orders SET status = 'cancelled', updated_at = ? WHERE status = 'pending_payment' AND created_at < ?"
+  ).bind(now, now - 1800).run();
 }
 
 // src/ai.ts
@@ -1367,7 +1464,9 @@ async function showProductDetail(env, chatId, productId, editMsgId) {
   const resolvedWarranty = extracted || (p.warranty && p.warranty !== "24H Warranty" && p.warranty !== "No Warranty" ? p.warranty : "");
   const warrantyLine = resolvedWarranty ? `
 Warranty: ${escHtml(resolvedWarranty)}` : "";
-  const cleanDesc = cleanDescriptionForDisplay(p.description || "", Boolean(resolvedWarranty));
+  const rawCleanDesc = cleanDescriptionForDisplay(p.description || "", Boolean(resolvedWarranty));
+  const cleanDesc = rawCleanDesc ? await translateDescriptionToBurmese(env, p.id, rawCleanDesc) : "";
+  if (cleanDesc && cleanDesc !== p.description) p.description = cleanDesc;
   const headerPart = `<b>${escHtml(p.name)}</b>
 Price: <b>${fmtMmk(p.price)}</b>
 Stock: <b>${p.stock}</b>` + warrantyLine;
