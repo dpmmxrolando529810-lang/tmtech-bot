@@ -29,6 +29,13 @@
       "new_sqlite_classes": ["StockLocker"]
     }
   ],
+  "workflows": [
+    {
+      "name": "supplier-retry-workflow",
+      "binding": "SUPPLIER_RETRY_WORKFLOW",
+      "class_name": "SupplierRetryWorkflow"
+    }
+  ],
   "triggers": {
     "crons": ["*/15 * * * *"]
   }
