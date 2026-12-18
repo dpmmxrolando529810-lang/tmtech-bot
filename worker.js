@@ -339,16 +339,19 @@ function extractSupplierWarranty(it, name, description) {
     "guarantee"
   ]);
   if (explicit) return explicit;
-  const combined = `${description}
-${name}`;
-  const holdMatch = combined.match(/warranty\s*hold\s*[:\-]?\s*([^\n.;,]{2,40})/i);
-  if (holdMatch) return holdMatch[1].trim();
-  const noWar = combined.match(/\b(no\s+warranty|without\s+warranty|no\s+replacement)\b/i);
-  if (noWar) return "No Warranty";
-  const fullWar = combined.match(/\b(full\s+warranty|\d+\s*(?:days?|months?|years?|hours?|h|d|m|y)\s*(?:full\s+)?warranty|warranty\s*(?:for\s*)?\d+\s*(?:days?|months?|years?|hours?|h|d|m|y))\b/i);
-  if (fullWar) return fullWar[1].trim();
-  const fwTag = name.match(/\bFW\b/);
-  if (fwTag) return "Full Warranty";
+  const durRe = /\b(full\s+warranty|lifetime\s+warranty|\d+\s*(?:days?|months?|years?|hours?|hrs?|h|d|m|y)\s*(?:full\s+)?warranty|warranty\s*(?:for\s*)?\d+\s*(?:days?|months?|years?|hours?|hrs?|h|d|m|y))\b/i;
+  const lineMatch = description.match(/(?:^|\n)[^\n]{0,12}?warranty(?:\s*hold)?\s*[:\-]\s*([^\n]{2,55})/i);
+  if (lineMatch) {
+    const val = lineMatch[1].replace(/[\s.,;]+$/, "").trim();
+    if (val) return val;
+  }
+  const titleDur = name.match(durRe);
+  if (titleDur) return titleDur[1].trim();
+  if (/\bFW\b/.test(name)) return "Full Warranty";
+  if (/\b(?:no\s+warranty|without\s+warranty)\b/i.test(name)) return "No Warranty";
+  const descDur = description.match(durRe);
+  if (descDur) return descDur[1].trim();
+  if (/\b(?:no\s+warranty|without\s+warranty)\b/i.test(description)) return "No Warranty";
   return "";
 }
 var DOCS_URL_RE = /\/(swagger|docs|redoc|api-docs|documentation|wiki|readme|guide|help)(\/|$|\?)/i;
@@ -1265,7 +1268,8 @@ async function showProductDetail(env, chatId, productId, editMsgId) {
     });
     return;
   }
-  const resolvedWarranty = p.warranty && p.warranty !== "24H Warranty" ? p.warranty : extractSupplierWarranty({}, p.name, p.description);
+  const extracted = extractSupplierWarranty({}, p.name, p.description);
+  const resolvedWarranty = extracted || (p.warranty && p.warranty !== "24H Warranty" && p.warranty !== "No Warranty" ? p.warranty : "");
   const warrantyLine = resolvedWarranty ? `
 Warranty: ${escHtml(resolvedWarranty)}` : "";
   const text = `<b>${escHtml(p.name)}</b>
