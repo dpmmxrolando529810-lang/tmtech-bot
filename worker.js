@@ -236,12 +236,16 @@ async function runCleanupCron(env) {
 
 // src/supplier.ts
 var BRAND_RULES = [
-  ["ChatGPT", /\b(chatgpt|gpt|openai|sora)\b/i],
-  ["Gemini", /\b(gemini|google ai|google one|veo)\b/i],
+  ["ChatGPT", /\b(chatgpt|gpt|openai|sora|codex)\b/i],
+  ["Gemini", /\b(gemini|google ai|google one|google ultra|veo)\b/i],
   ["Claude", /\b(claude|anthropic)\b/i],
+  ["DeepSeek", /\bdeepseek\b/i],
+  ["Kling AI", /\bkling\b/i],
+  ["MiniMax", /\bminimax\b/i],
+  ["Higgsfield", /\bhiggsfield\b/i],
   ["CapCut", /\bcapcut\b/i],
   ["Canva", /\bcanva\b/i],
-  ["VPN", /\b(vpn|nordvpn|expressvpn|surfshark|outline|v2ray|warp|mullvad|proton|hma|hidemyass|windscribe)\b/i],
+  ["VPN", /\b(vpn|nordvpn|expressvpn|surfshark|purevpn|outline|v2ray|warp|mullvad|proton|hma|hidemyass|windscribe)\b/i],
   ["Netflix", /\bnetflix\b/i],
   ["Spotify", /\bspotify\b/i],
   ["YouTube", /\b(youtube|yt premium)\b/i],
@@ -272,15 +276,41 @@ var BRAND_RULES = [
   ["Suno", /\bsuno\b/i],
   ["Runway", /\brunway\b/i],
   ["Picsart", /\bpicsart\b/i],
-  ["TradingView", /\btradingview\b/i]
+  ["TradingView", /\btradingview\b/i],
+  ["OTP & Email", /\b(otp|phone number|rent email|temp mail|sms verify)\b/i],
+  ["Streaming", /\b(galaxy play|fpt play|vieon|iqiyi|wetv|viki|hbo|max)\b/i],
+  ["AI Tools", /\b(muse ai|poe|character ai|gamma|heygen|synthesia|luma|hailuo|ideogram|leonardo|quillbot)\b/i]
 ];
+var JUNK_CATEGORIES = /* @__PURE__ */ new Set([
+  "account",
+  "accounts",
+  "upgrade_account",
+  "upgrade",
+  "slot",
+  "slots",
+  "product",
+  "products",
+  "digital",
+  "service",
+  "services",
+  "item",
+  "items",
+  "goods",
+  "general",
+  "default",
+  "other",
+  "null",
+  "undefined"
+]);
 function detectBrandCategory(name, rawCategory) {
-  const hay = `${rawCategory ?? ""} ${name}`;
+  const hay = `${name} ${rawCategory ?? ""}`;
   for (const [brand, re] of BRAND_RULES) {
     if (re.test(hay)) return brand;
   }
   const clean = (rawCategory ?? "").trim();
-  if (clean && clean.length <= 24) return clean;
+  if (clean && clean.length <= 24 && !JUNK_CATEGORIES.has(clean.toLowerCase())) {
+    return clean;
+  }
   return "Other";
 }
 function calcMmkPrice(usd, fxRate, profitMmk) {
@@ -1024,14 +1054,14 @@ async function syncSupplierSource(env, source, docsUrl) {
         )
       )
     );
-    const rawCat = pickStr(it, ["_parent_category", "category_name", "category", "productType", "group", "brand", "type"]);
+    const rawCat = pickStr(it, ["_parent_category", "category_name", "category", "group", "brand"]);
     const category = detectBrandCategory(name, rawCat);
     const description = pickStr(it, ["description", "desc", "details", "short_description", "info"]);
     const usageGuide = pickStr(it, ["usage_guide", "instructions", "guide", "how_to_use", "note", "tutorial"]);
     const warranty = extractSupplierWarranty(it, name, description);
-    const isActive = stock > 0 && rawPrice > 0 ? 1 : 0;
     const prev = existingMap.get(extId);
     if (prev) existingMap.delete(extId);
+    const isActive = prev?.active === -1 ? -1 : stock > 0 && rawPrice > 0 ? 1 : 0;
     if (!prev) {
       stmts.push(
         env.DB.prepare(
@@ -1086,9 +1116,9 @@ async function syncSupplierSource(env, source, docsUrl) {
     }
   }
   for (const gone of existingMap.values()) {
-    if (gone.active === 1 || gone.stock > 0) {
+    if (gone.active === 1 || gone.active !== -1 && gone.stock > 0) {
       stmts.push(
-        env.DB.prepare("UPDATE bot_products SET stock = 0, active = 0, updated_at = ? WHERE id = ?").bind(
+        env.DB.prepare("UPDATE bot_products SET stock = 0, active = CASE WHEN active = -1 THEN -1 ELSE 0 END, updated_at = ? WHERE id = ?").bind(
           now,
           gone.id
         )
@@ -1133,6 +1163,27 @@ async function syncAllActiveSuppliers(env) {
     } catch {
     }
   }
+}
+async function recategorizeAllProducts(env) {
+  const rows = await env.DB.prepare("SELECT id, name, category FROM bot_products").all();
+  const now = nowSec();
+  const stmts = [];
+  for (const r of rows.results) {
+    const nextCat = detectBrandCategory(r.name, r.category);
+    if (nextCat !== r.category) {
+      stmts.push(
+        env.DB.prepare("UPDATE bot_products SET category = ?, updated_at = ? WHERE id = ?").bind(
+          nextCat,
+          now,
+          r.id
+        )
+      );
+    }
+  }
+  for (let i = 0; i < stmts.length; i += 50) {
+    await env.DB.batch(stmts.slice(i, i + 50));
+  }
+  return stmts.length;
 }
 
 // src/ai.ts
@@ -2271,30 +2322,154 @@ Profit: <b>${fmtMmk(month?.prof ?? 0)}</b>`;
     return true;
   }
   if (data.startsWith("adm:prods:")) {
-    const page = Number(data.split(":")[2] || 0);
-    const perPage = 8;
-    const rows = await env.DB.prepare("SELECT * FROM bot_products ORDER BY id DESC LIMIT ? OFFSET ?").bind(perPage + 1, page * perPage).all();
-    const hasNext = rows.results.length > perPage;
-    const items = rows.results.slice(0, perPage);
-    const buttons = items.map((p) => [
-      {
-        text: `${p.active ? "" : "[Off] "}[${p.category}] ${p.name.slice(0, 20)} \xB7 ${Math.round(p.price / 1e3)}k`,
-        callback_data: `adm:prod:view:${p.id}`
-      }
+    await recategorizeAllProducts(env);
+    invalidateProductsCache();
+    const rows = await env.DB.prepare(
+      "SELECT category, COUNT(*) AS total, SUM(CASE WHEN active = 1 AND stock > 0 THEN 1 ELSE 0 END) AS shown FROM bot_products GROUP BY category ORDER BY category ASC"
+    ).all();
+    const buttons = [];
+    for (let i = 0; i < rows.results.length; i += 2) {
+      const pair = rows.results.slice(i, i + 2).map((c) => ({
+        text: `${c.shown > 0 ? "\u2705" : "\u274C"} ${c.category} (${c.shown}/${c.total})`,
+        callback_data: `adm:pcat:${encodeURIComponent(c.category)}:0`,
+        style: c.shown > 0 ? "success" : "danger"
+      }));
+      buttons.push(pair);
+    }
+    buttons.push([
+      { text: "\u2705 Show All", callback_data: "adm:catall:on", style: "success" },
+      { text: "\u274C Hide All", callback_data: "adm:catall:off", style: "danger" }
     ]);
+    buttons.push([
+      { text: "+ Add Product", callback_data: "adm:prod:add", style: "primary" },
+      { text: "Back", callback_data: "adm:home", style: "primary" }
+    ]);
+    const totalShown = rows.results.reduce((s, r) => s + Number(r.shown || 0), 0);
+    const totalAll = rows.results.reduce((s, r) => s + Number(r.total || 0), 0);
+    await editMessageText(
+      env,
+      admin.telegram_id,
+      msgId,
+      `<b>Product Picker (${totalShown}/${totalAll} Shown)</b>
+
+Category \u101B\u103D\u1031\u1038\u1015\u103C\u102E\u1038 \u1019\u101B\u1031\u102C\u1004\u103A\u1038\u1001\u103B\u1004\u103A\u1010\u1032\u1037 Product \u1010\u103D\u1031\u1000\u102D\u102F \u1041 \u1001\u103B\u1000\u103A\u1014\u103E\u102D\u1015\u103A\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A\u104B`,
+      { inline_keyboard: buttons }
+    );
+    return true;
+  }
+  if (data === "adm:catall:on" || data === "adm:catall:off") {
+    const turnOn = data === "adm:catall:on";
+    if (turnOn) {
+      await env.DB.prepare("UPDATE bot_products SET active = CASE WHEN stock > 0 THEN 1 ELSE 0 END, updated_at = ?").bind(nowSec()).run();
+    } else {
+      await env.DB.prepare("UPDATE bot_products SET active = -1, updated_at = ?").bind(nowSec()).run();
+    }
+    invalidateProductsCache();
+    const rows = await env.DB.prepare(
+      "SELECT category, COUNT(*) AS total, SUM(CASE WHEN active = 1 AND stock > 0 THEN 1 ELSE 0 END) AS shown FROM bot_products GROUP BY category ORDER BY category ASC"
+    ).all();
+    const buttons = [];
+    for (let i = 0; i < rows.results.length; i += 2) {
+      const pair = rows.results.slice(i, i + 2).map((c) => ({
+        text: `${c.shown > 0 ? "\u2705" : "\u274C"} ${c.category} (${c.shown}/${c.total})`,
+        callback_data: `adm:pcat:${encodeURIComponent(c.category)}:0`,
+        style: c.shown > 0 ? "success" : "danger"
+      }));
+      buttons.push(pair);
+    }
+    buttons.push([
+      { text: "\u2705 Show All", callback_data: "adm:catall:on", style: "success" },
+      { text: "\u274C Hide All", callback_data: "adm:catall:off", style: "danger" }
+    ]);
+    buttons.push([
+      { text: "+ Add Product", callback_data: "adm:prod:add", style: "primary" },
+      { text: "Back", callback_data: "adm:home", style: "primary" }
+    ]);
+    const totalShown = rows.results.reduce((s, r) => s + Number(r.shown || 0), 0);
+    const totalAll = rows.results.reduce((s, r) => s + Number(r.total || 0), 0);
+    await editMessageText(
+      env,
+      admin.telegram_id,
+      msgId,
+      `<b>Product Picker (${totalShown}/${totalAll} Shown)</b>
+
+${turnOn ? "All products enabled." : "All products hidden \u2014 tap any category to pick what to sell."}`,
+      { inline_keyboard: buttons }
+    );
+    return true;
+  }
+  if (data.startsWith("adm:pcat:") || data.startsWith("adm:ptog:") || data.startsWith("adm:cset:")) {
+    let category = "";
+    let page = 0;
+    if (data.startsWith("adm:pcat:")) {
+      const parts = data.split(":");
+      category = decodeURIComponent(parts[2] || "");
+      page = Number(parts[3] || 0);
+    } else if (data.startsWith("adm:ptog:")) {
+      const parts = data.split(":");
+      const pid = Number(parts[2]);
+      category = decodeURIComponent(parts[3] || "");
+      page = Number(parts[4] || 0);
+      const cur = await env.DB.prepare("SELECT active, stock FROM bot_products WHERE id = ?").bind(pid).first();
+      if (cur) {
+        const nextActive = cur.active === 1 ? -1 : cur.stock > 0 ? 1 : 0;
+        await env.DB.prepare("UPDATE bot_products SET active = ?, updated_at = ? WHERE id = ?").bind(nextActive, nowSec(), pid).run();
+        invalidateProductsCache();
+      }
+    } else if (data.startsWith("adm:cset:")) {
+      const parts = data.split(":");
+      const mode = parts[2];
+      category = decodeURIComponent(parts[3] || "");
+      page = 0;
+      if (mode === "on") {
+        await env.DB.prepare(
+          "UPDATE bot_products SET active = CASE WHEN stock > 0 THEN 1 ELSE 0 END, updated_at = ? WHERE category = ?"
+        ).bind(nowSec(), category).run();
+      } else {
+        await env.DB.prepare("UPDATE bot_products SET active = -1, updated_at = ? WHERE category = ?").bind(nowSec(), category).run();
+      }
+      invalidateProductsCache();
+    }
+    const perPage = 8;
+    const allInCat = await env.DB.prepare(
+      "SELECT * FROM bot_products WHERE category = ? ORDER BY price ASC, id ASC"
+    ).bind(category).all();
+    const total = allInCat.results.length;
+    const shownCnt = allInCat.results.filter((p) => p.active === 1 && p.stock > 0).length;
+    const offset = Math.max(0, page) * perPage;
+    const items = allInCat.results.slice(offset, offset + perPage);
+    const hasNext = total > offset + perPage;
+    const encCat = encodeURIComponent(category);
+    const buttons = items.map((p) => {
+      const isShown = p.active === 1 && p.stock > 0;
+      const tag = p.active === -1 ? "\u274C" : p.stock <= 0 ? "\u23F3" : "\u2705";
+      return [
+        {
+          text: `${tag} ${p.name.slice(0, 28)} \xB7 ${Math.round(p.price / 1e3)}k`,
+          callback_data: `adm:ptog:${p.id}:${encCat}:${page}`,
+          style: isShown ? "success" : "danger"
+        }
+      ];
+    });
     const nav = [];
-    if (page > 0) nav.push({ text: "Prev", callback_data: `adm:prods:${page - 1}` });
-    if (hasNext) nav.push({ text: "Next", callback_data: `adm:prods:${page + 1}` });
+    if (page > 0) nav.push({ text: "Prev", callback_data: `adm:pcat:${encCat}:${page - 1}` });
+    if (hasNext) nav.push({ text: "Next", callback_data: `adm:pcat:${encCat}:${page + 1}` });
     if (nav.length) buttons.push(nav);
     buttons.push([
-      { text: "Add Product", callback_data: "adm:prod:add", style: "success" },
-      { text: "Back", callback_data: "adm:home", style: "primary" }
+      { text: "\u2705 Show Category", callback_data: `adm:cset:on:${encCat}`, style: "success" },
+      { text: "\u274C Hide Category", callback_data: `adm:cset:off:${encCat}`, style: "danger" }
+    ]);
+    buttons.push([
+      { text: "All Categories", callback_data: "adm:prods:0", style: "primary" },
+      { text: "Admin Panel", callback_data: "adm:home", style: "primary" }
     ]);
     await editMessageText(
       env,
       admin.telegram_id,
       msgId,
-      `<b>Products (Page ${page + 1})</b>`,
+      `<b>${escHtml(category)}</b> (${shownCnt}/${total} Shown \xB7 Page ${page + 1})
+
+\u2705 = \u1006\u102D\u102F\u1004\u103A\u1019\u103E\u102C\u1015\u103C \xB7 \u274C = \u1016\u103B\u1031\u102C\u1000\u103A\u1011\u102C\u1038 (\u1014\u103E\u102D\u1015\u103A\u1015\u103C\u102E\u1038 \u1021\u1016\u103D\u1004\u1037\u103A/\u1021\u1015\u102D\u1010\u103A \u101C\u102F\u1015\u103A\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A)`,
       { inline_keyboard: buttons }
     );
     return true;
@@ -2814,8 +2989,8 @@ Total: ${syncRes.total} \xB7 New: ${syncRes.created} \xB7 Updated: ${syncRes.upd
     {
       inline_keyboard: [
         [
-          { text: "Supplier APIs", callback_data: "adm:sources", style: "primary" },
-          { text: "Shop", callback_data: "shop:cats", style: "success" }
+          { text: "Pick Products", callback_data: "adm:prods:0", style: "success" },
+          { text: "Supplier APIs", callback_data: "adm:sources", style: "primary" }
         ]
       ]
     }
