@@ -345,7 +345,7 @@ ${name}`;
   if (holdMatch) return holdMatch[1].trim();
   const noWar = combined.match(/\b(no\s+warranty|without\s+warranty|no\s+replacement)\b/i);
   if (noWar) return "No Warranty";
-  const fullWar = combined.match(/\b(full\s+warranty|\d+\s*(?:days?|months?|hours?|h|d|m)\s*(?:full\s+)?warranty|warranty\s*(?:for\s*)?\d+\s*(?:days?|months?|hours?|h|d|m))\b/i);
+  const fullWar = combined.match(/\b(full\s+warranty|\d+\s*(?:days?|months?|years?|hours?|h|d|m|y)\s*(?:full\s+)?warranty|warranty\s*(?:for\s*)?\d+\s*(?:days?|months?|years?|hours?|h|d|m|y))\b/i);
   if (fullWar) return fullWar[1].trim();
   const fwTag = name.match(/\bFW\b/);
   if (fwTag) return "Full Warranty";
@@ -1139,24 +1139,17 @@ function isAdmin(env, userId) {
   const adminIds = (env.ADMIN_TELEGRAM_ID || "").split(",").map((s) => s.trim()).filter(Boolean);
   return adminIds.includes(String(userId));
 }
-function mainMenuKeyboard(admin) {
+function mainMenuKeyboard(_admin) {
   const rows = [
     [
       { text: "\u{1F6CD} \u101D\u101A\u103A\u101A\u1030\u101B\u1014\u103A", callback_data: "shop:cats", style: "primary" },
-      { text: "\u{1F50D} \u101B\u103E\u102C\u101B\u1014\u103A", callback_data: "shop:search", style: "primary" }
-    ],
-    [
-      { text: "\u{1F4B3} \u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A", callback_data: "wallet:home", style: "success" },
       { text: "\u{1F4E6} Order \u1019\u103B\u102C\u1038", callback_data: "orders:list:0", style: "primary" }
     ],
     [
-      { text: "\u2753 \u1021\u1000\u1030\u1021\u100A\u102E", callback_data: "sup:ai", style: "primary" },
+      { text: "\u{1F4B3} \u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A", callback_data: "wallet:home", style: "success" },
       { text: "\u{1F4AC} Support", callback_data: "sup:live", style: "success" }
     ]
   ];
-  if (admin) {
-    rows.push([{ text: "Admin Panel", callback_data: "adm:home", style: "primary" }]);
-  }
   return { inline_keyboard: rows };
 }
 async function ensureChannelJoined(env, userId, settings) {
@@ -1219,7 +1212,6 @@ async function showCategories(env, chatId, editMsgId) {
     buttons.push(row);
   }
   buttons.push([
-    { text: "\u{1F50D} \u101B\u103E\u102C\u101B\u1014\u103A", callback_data: "shop:search", style: "primary" },
     { text: "Home", callback_data: "home:menu", style: "primary" }
   ]);
   const text = `<b>Categories</b>
@@ -1273,8 +1265,9 @@ async function showProductDetail(env, chatId, productId, editMsgId) {
     });
     return;
   }
-  const warrantyLine = p.warranty ? `
-Warranty: ${escHtml(p.warranty)}` : "";
+  const resolvedWarranty = p.warranty && p.warranty !== "24H Warranty" ? p.warranty : extractSupplierWarranty({}, p.name, p.description);
+  const warrantyLine = resolvedWarranty ? `
+Warranty: ${escHtml(resolvedWarranty)}` : "";
   const text = `<b>${escHtml(p.name)}</b>
 Price: <b>${fmtMmk(p.price)}</b>
 Stock: <b>${p.stock}</b>` + warrantyLine + (p.description ? `
@@ -1975,9 +1968,11 @@ Ref: <code>${escHtml(txnRef)}</code>`;
     const adminId = (env.ADMIN_TELEGRAM_ID || "").split(",")[0]?.trim();
     if (adminId) {
       const uname = user.username ? `@${escHtml(user.username)}` : escHtml(user.first_name || "Customer");
-      const header = `<b>Message from ${uname}</b> (<code>${user.telegram_id}</code>)
+      const header = `<b>Support \xB7 ${uname}</b> (<code>${user.telegram_id}</code>)${text ? `
 
-${escHtml(text)}`;
+${escHtml(text)}` : ""}
+
+<i>\u21A9\uFE0F Swipe-Reply \u101C\u102F\u1015\u103A\u1015\u103C\u102E\u1038 \u1015\u103C\u1014\u103A\u1016\u103C\u1031\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A</i>`;
       const sent = photoId ? await sendPhoto(env, adminId, photoId, header) : await sendMessage(env, adminId, header);
       if (sent.messageId) {
         await env.DB.prepare(
@@ -2088,11 +2083,19 @@ async function handleAdminReplyMessage(env, msg, adminId) {
     "SELECT telegram_id FROM bot_support_messages WHERE admin_msg_id = ? LIMIT 1"
   ).bind(replyId).first();
   if (sup) {
-    const body = `<b>Admin:</b>
-${escHtml(text)}`;
-    if (photoId) await sendPhoto(env, sup.telegram_id, photoId, body);
-    else await sendMessage(env, sup.telegram_id, body);
-    await sendMessage(env, adminId, `Sent to <code>${sup.telegram_id}</code>`);
+    const body = `<b>Admin Support:</b>${text ? `
+${escHtml(text)}` : ""}`;
+    const replyKb = {
+      inline_keyboard: [
+        [
+          { text: "\u{1F4AC} \u1011\u1015\u103A\u1019\u1031\u1038\u101B\u1014\u103A", callback_data: "sup:live", style: "success" },
+          { text: "Home", callback_data: "home:menu", style: "primary" }
+        ]
+      ]
+    };
+    if (photoId) await sendPhoto(env, sup.telegram_id, photoId, body, replyKb);
+    else await sendMessage(env, sup.telegram_id, body, replyKb);
+    await sendMessage(env, adminId, `Reply \u1015\u102D\u102F\u1037\u1015\u103C\u102E\u1038\u1015\u102B\u1015\u103C\u102E (<code>${sup.telegram_id}</code>)`);
     return true;
   }
   return false;
