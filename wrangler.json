@@ -1,0 +1,22 @@
+{
+  "name": "tmtech-bot",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "keep_vars": true,
+  "observability": {
+    "enabled": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "digital-hub",
+      "database_id": "b6064f97-287d-42d9-9f0c-dc4399a7097d"
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  }
+}

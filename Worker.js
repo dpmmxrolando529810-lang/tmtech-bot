@@ -1,0 +1,2727 @@
+// src/tg.ts
+function escHtml(text) {
+  return String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function fmtMmk(amount) {
+  return `${Math.round(amount).toLocaleString("en-US")} MMK`;
+}
+function nowSec() {
+  return Math.floor(Date.now() / 1e3);
+}
+function genCode(prefix) {
+  const d = /* @__PURE__ */ new Date();
+  const ymd = d.getUTCFullYear().toString().slice(-2) + String(d.getUTCMonth() + 1).padStart(2, "0") + String(d.getUTCDate()).padStart(2, "0");
+  const rand = Math.floor(1e3 + Math.random() * 9e3);
+  return `${prefix}-${ymd}-${rand}`;
+}
+async function tgCall(env, method, payload) {
+  const url = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  try {
+    return await res.json();
+  } catch {
+    return { ok: false, description: `HTTP ${res.status}` };
+  }
+}
+async function sendMessage(env, chatId, text, replyMarkup, extra) {
+  const res = await tgCall(env, "sendMessage", {
+    chat_id: chatId,
+    text: text.slice(0, 4090),
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    ...replyMarkup ? { reply_markup: replyMarkup } : {},
+    ...extra ?? {}
+  });
+  return { ok: res.ok, messageId: res.result?.message_id };
+}
+async function editMessageText(env, chatId, messageId, text, replyMarkup) {
+  const res = await tgCall(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    text: text.slice(0, 4090),
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    ...replyMarkup ? { reply_markup: replyMarkup } : {}
+  });
+  if (!res.ok) {
+    if (res.description?.includes("there is no text in the message")) {
+      const sent = await sendMessage(env, chatId, text, replyMarkup);
+      return sent.ok;
+    }
+  }
+  return res.ok;
+}
+async function sendPhoto(env, chatId, photo, caption, replyMarkup) {
+  const res = await tgCall(env, "sendPhoto", {
+    chat_id: chatId,
+    photo,
+    caption: caption.slice(0, 1020),
+    parse_mode: "HTML",
+    ...replyMarkup ? { reply_markup: replyMarkup } : {}
+  });
+  return { ok: res.ok, messageId: res.result?.message_id };
+}
+async function answerCallback(env, callbackId, text, showAlert = false) {
+  await tgCall(env, "answerCallbackQuery", {
+    callback_query_id: callbackId,
+    ...text ? { text: text.slice(0, 190), show_alert: showAlert } : {}
+  });
+}
+async function checkChannelMember(env, channel, userId) {
+  const chatId = channel.startsWith("@") || channel.startsWith("-") ? channel : `@${channel}`;
+  const res = await tgCall(env, "getChatMember", {
+    chat_id: chatId,
+    user_id: userId
+  });
+  if (!res.ok || !res.result) return true;
+  return ["creator", "administrator", "member", "restricted"].includes(res.result.status);
+}
+async function setWebhook(env, webhookUrl, secretToken) {
+  const res = await tgCall(env, "setWebhook", {
+    url: webhookUrl,
+    allowed_updates: ["message", "callback_query"],
+    ...secretToken ? { secret_token: secretToken } : {}
+  });
+  await tgCall(env, "setMyCommands", {
+    commands: [
+      { command: "start", description: "\u1015\u1004\u103A\u1019 Menu \u1016\u103D\u1004\u1037\u103A\u101B\u1014\u103A" },
+      { command: "search", description: "\u1015\u1005\u1039\u1005\u100A\u103A\u1038\u101B\u103E\u102C\u101B\u1014\u103A (\u1025\u1015\u1019\u102C /search gpt)" },
+      { command: "orders", description: "\u1000\u103B\u103D\u1014\u103A\u102F\u1015\u103A\u104F Order \u1019\u103B\u102C\u1038\u1000\u103C\u100A\u1037\u103A\u101B\u1014\u103A" },
+      { command: "wallet", description: "Wallet \u101C\u1000\u103A\u1000\u103B\u1014\u103A\u1004\u103D\u1031 / \u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A\u101B\u1014\u103A" },
+      { command: "admin", description: "Admin Panel (\u1006\u102D\u102F\u1004\u103A\u101B\u103E\u1004\u103A\u101E\u102E\u1038\u101E\u1014\u1037\u103A)" }
+    ]
+  });
+  return { ok: res.ok, description: res.description };
+}
+
+// src/db.ts
+var settingsCache = null;
+var productsCache = null;
+var userCache = /* @__PURE__ */ new Map();
+function invalidateProductsCache() {
+  productsCache = null;
+}
+async function getActiveProducts(env, forceFresh = false) {
+  const now = Date.now();
+  if (!forceFresh && productsCache && productsCache.exp > now) {
+    return productsCache.data;
+  }
+  const rows = await env.DB.prepare(
+    "SELECT * FROM bot_products WHERE active = 1 ORDER BY category ASC, price ASC"
+  ).all();
+  productsCache = { data: rows.results, exp: now + 6e4 };
+  return rows.results;
+}
+async function getUserFast(env, tgUser, forceWrite = false) {
+  const nowMs = Date.now();
+  if (!forceWrite) {
+    const cached = userCache.get(tgUser.id);
+    if (cached && cached.exp > nowMs) return cached.data;
+  }
+  const now = nowSec();
+  let row = null;
+  if (!forceWrite) {
+    row = await env.DB.prepare("SELECT * FROM bot_users WHERE telegram_id = ?").bind(tgUser.id).first();
+  }
+  if (!row || forceWrite) {
+    row = await env.DB.prepare(
+      `INSERT INTO bot_users (telegram_id, username, first_name, balance, state, banned, created_at, updated_at)
+       VALUES (?, ?, ?, 0, NULL, 0, ?, ?)
+       ON CONFLICT(telegram_id) DO UPDATE SET
+         username = excluded.username,
+         first_name = excluded.first_name,
+         updated_at = excluded.updated_at
+       RETURNING *`
+    ).bind(tgUser.id, tgUser.username ?? null, tgUser.first_name ?? null, now, now).first();
+  }
+  const finalUser = row ?? {
+    telegram_id: tgUser.id,
+    username: tgUser.username ?? null,
+    first_name: tgUser.first_name ?? null,
+    balance: 0,
+    state: null,
+    banned: 0,
+    created_at: now,
+    updated_at: now
+  };
+  userCache.set(tgUser.id, { data: finalUser, exp: nowMs + 15e3 });
+  return finalUser;
+}
+function parseUserState(raw) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+async function setUserState(env, telegramId, state) {
+  const raw = state ? JSON.stringify(state) : null;
+  await env.DB.prepare("UPDATE bot_users SET state = ?, updated_at = ? WHERE telegram_id = ?").bind(raw, nowSec(), telegramId).run();
+  const cached = userCache.get(telegramId);
+  if (cached) cached.data = { ...cached.data, state: raw };
+}
+async function getSettings(env, forceFresh = false) {
+  const now = Date.now();
+  if (!forceFresh && settingsCache && settingsCache.exp > now) {
+    return settingsCache.data;
+  }
+  const rows = await env.DB.prepare("SELECT key, value FROM bot_settings").all();
+  const map = {};
+  for (const r of rows.results) map[r.key] = r.value;
+  settingsCache = { data: map, exp: now + 6e4 };
+  return map;
+}
+async function setSetting(env, key, value) {
+  await env.DB.prepare(
+    "INSERT INTO bot_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  ).bind(key, value).run();
+  if (settingsCache) settingsCache.data[key] = value;
+}
+async function isDuplicateTxnRef(env, rawRef) {
+  const ref = rawRef.trim().toUpperCase();
+  if (ref.length < 4) return false;
+  const [inOrders, inTopups] = await Promise.all([
+    env.DB.prepare(
+      "SELECT id FROM bot_orders WHERE UPPER(txn_ref) = ? AND status NOT IN ('rejected', 'cancelled') LIMIT 1"
+    ).bind(ref).first(),
+    env.DB.prepare(
+      "SELECT id FROM bot_topups WHERE UPPER(txn_ref) = ? AND status != 'rejected' LIMIT 1"
+    ).bind(ref).first()
+  ]);
+  return Boolean(inOrders || inTopups);
+}
+async function atomicDeductBalance(env, telegramId, amount) {
+  if (amount <= 0) return true;
+  const res = await env.DB.prepare(
+    "UPDATE bot_users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ? AND balance >= ?"
+  ).bind(amount, nowSec(), telegramId, amount).run();
+  userCache.delete(telegramId);
+  return (res.meta?.changes ?? 0) > 0;
+}
+async function addBalance(env, telegramId, amount) {
+  if (amount <= 0) return;
+  await env.DB.prepare("UPDATE bot_users SET balance = balance + ?, updated_at = ? WHERE telegram_id = ?").bind(amount, nowSec(), telegramId).run();
+  userCache.delete(telegramId);
+}
+async function popStockKeys(env, productId, qty, orderId) {
+  const rows = await env.DB.prepare(
+    "SELECT id, key_text FROM bot_stock_keys WHERE product_id = ? AND used = 0 ORDER BY id ASC LIMIT ?"
+  ).bind(productId, qty).all();
+  if (rows.results.length < qty) return null;
+  const ids = rows.results.map((r) => r.id);
+  const placeholders = ids.map(() => "?").join(",");
+  await env.DB.prepare(
+    `UPDATE bot_stock_keys SET used = 1, order_id = ? WHERE id IN (${placeholders})`
+  ).bind(orderId, ...ids).run();
+  const remaining = await env.DB.prepare(
+    "SELECT COUNT(*) AS cnt FROM bot_stock_keys WHERE product_id = ? AND used = 0"
+  ).bind(productId).first();
+  await env.DB.prepare("UPDATE bot_products SET stock = ?, updated_at = ? WHERE id = ?").bind(remaining?.cnt ?? 0, nowSec(), productId).run();
+  invalidateProductsCache();
+  return rows.results.map((r) => r.key_text);
+}
+async function runCleanupCron(env) {
+  const now = nowSec();
+  await env.DB.prepare(
+    "UPDATE bot_orders SET status = 'cancelled', updated_at = ? WHERE status = 'pending_payment' AND created_at < ?"
+  ).bind(now, now - 1800).run();
+}
+
+// src/ai.ts
+async function askAiSupport(env, userQuestion, storeName, adminUsername) {
+  if (!env.AI) {
+    return `AI Support \u1000\u102D\u102F \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u1010\u101A\u103A\u104B` + (adminUsername ? ` Admin @${adminUsername.replace(/^@/, "")} \u1006\u102E \u1010\u102D\u102F\u1000\u103A\u101B\u102D\u102F\u1000\u103A\u1006\u1000\u103A\u101E\u103D\u101A\u103A\u1019\u1031\u1038\u1019\u103C\u1014\u103A\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A\u104B` : "");
+  }
+  const products = await env.DB.prepare(
+    "SELECT category, name, price, stock, warranty, delivery_type FROM bot_products WHERE active = 1 ORDER BY category, price ASC LIMIT 40"
+  ).all();
+  const catalogLines = products.results.length ? products.results.map(
+    (p) => `- [${p.category}] ${p.name}: ${fmtMmk(p.price)} | Stock: ${p.stock} | ${p.warranty} | ${p.delivery_type === "stock" ? "Instant" : "5-15 mins"}`
+  ).join("\n") : "(No products listed yet)";
+  const systemPrompt = [
+    `You are the helpful customer support assistant for "${storeName}", a digital products & AI subscriptions Telegram shop in Myanmar.`,
+    `Reply naturally in Burmese (Myanmar language) unless the user writes in English. Keep answers short, polite, accurate, and practical (under 6 lines).`,
+    `Payment methods: KBZPay, MMQR, and Wallet Balance inside this Telegram Bot.`,
+    `Never invent products, prices, or policies that are not in the catalog below.`,
+    adminUsername ? `For refunds or complex issues, direct the user to Admin @${adminUsername.replace(/^@/, "")} or the Live Chat button.` : "",
+    `Current Catalog:
+${catalogLines}`
+  ].filter(Boolean).join("\n\n");
+  try {
+    const out = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userQuestion.slice(0, 600) }
+      ],
+      max_tokens: 350
+    });
+    const reply = out?.response?.trim();
+    if (reply) return reply;
+  } catch (err) {
+    console.error("Workers AI error:", err);
+  }
+  return `AI Support \u1001\u100F\u1019\u1021\u102C\u1038\u1016\u103C\u1005\u103A\u1014\u1031\u1015\u102B\u1010\u101A\u103A\u104B \u1001\u100F\u1014\u1031\u1019\u103E \u1015\u103C\u1014\u103A\u1019\u1031\u1038\u1000\u103C\u100A\u1037\u103A\u1015\u102B` + (adminUsername ? ` (\u101E\u102D\u102F\u1037) Admin @${adminUsername.replace(/^@/, "")} \u1006\u102E \u1010\u102D\u102F\u1000\u103A\u101B\u102D\u102F\u1000\u103A\u1019\u1031\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u1010\u101A\u103A\u104B` : "\u104B");
+}
+
+// src/customer.ts
+function isAdmin(env, userId) {
+  const adminIds = (env.ADMIN_TELEGRAM_ID || "").split(",").map((s) => s.trim()).filter(Boolean);
+  return adminIds.includes(String(userId));
+}
+function mainMenuKeyboard(admin) {
+  const rows = [
+    [
+      { text: "\u{1F6CD} \u101D\u101A\u103A\u101A\u1030\u101B\u1014\u103A", callback_data: "shop:cats", style: "primary" },
+      { text: "\u{1F50D} \u101B\u103E\u102C\u101B\u1014\u103A", callback_data: "shop:search", style: "primary" }
+    ],
+    [
+      { text: "\u{1F4B3} \u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A", callback_data: "wallet:home", style: "success" },
+      { text: "\u{1F4E6} Order \u1019\u103B\u102C\u1038", callback_data: "orders:list:0", style: "primary" }
+    ],
+    [
+      { text: "\u2753 \u1021\u1000\u1030\u1021\u100A\u102E", callback_data: "sup:ai", style: "primary" },
+      { text: "\u{1F4AC} Support", callback_data: "sup:live", style: "success" }
+    ]
+  ];
+  if (admin) {
+    rows.push([{ text: "Admin Panel", callback_data: "adm:home", style: "primary" }]);
+  }
+  return { inline_keyboard: rows };
+}
+async function ensureChannelJoined(env, userId, settings) {
+  const ch = (settings.force_channel || "").trim();
+  if (!ch || isAdmin(env, userId)) return true;
+  const joined = await checkChannelMember(env, ch, userId);
+  if (joined) return true;
+  const clean = ch.replace(/^@/, "");
+  await sendMessage(
+    env,
+    userId,
+    `Bot \u101E\u102F\u1036\u1038\u101B\u1014\u103A <b>@${escHtml(clean)}</b> Channel \u1000\u102D\u102F \u1021\u101B\u1004\u103A Join \u1015\u1031\u1038\u1015\u102B\u104B`,
+    {
+      inline_keyboard: [
+        [{ text: "Join Channel", url: `https://t.me/${clean}`, style: "primary" }],
+        [{ text: "Joined \u2014 Continue", callback_data: "home:menu", style: "success" }]
+      ]
+    }
+  );
+  return false;
+}
+async function showMainMenu(env, user, settings, editMsgId) {
+  if (user.state) await setUserState(env, user.telegram_id, null);
+  const storeName = settings.store_name || "TM-Tech Store";
+  const uname = user.username ? `@${escHtml(user.username)}` : escHtml(user.first_name || "Customer");
+  const text = `<b>${escHtml(storeName)}</b>
+Account: ${uname}
+ID: <code>${user.telegram_id}</code>
+Balance: <b>${fmtMmk(user.balance)}</b>`;
+  const kb = mainMenuKeyboard(isAdmin(env, user.telegram_id));
+  if (editMsgId) {
+    await editMessageText(env, user.telegram_id, editMsgId, text, kb);
+  } else {
+    await sendMessage(env, user.telegram_id, text, kb);
+  }
+}
+async function showCategories(env, chatId, editMsgId) {
+  const allProds = await getActiveProducts(env);
+  const catMap = /* @__PURE__ */ new Map();
+  for (const p of allProds) catMap.set(p.category, (catMap.get(p.category) ?? 0) + 1);
+  const rows = {
+    results: Array.from(catMap.entries()).sort((a, b) => a[0].localeCompare(b[0])).map(([category, cnt]) => ({ category, cnt }))
+  };
+  if (!rows.results.length) {
+    const kb = {
+      inline_keyboard: [[{ text: "Back", callback_data: "home:menu" }]]
+    };
+    const msg = "\u1015\u1005\u1039\u1005\u100A\u103A\u1038\u1005\u102C\u101B\u1004\u103A\u1038 \u1019\u101B\u103E\u102D\u101E\u1031\u1038\u1015\u102B\u104B";
+    if (editMsgId) await editMessageText(env, chatId, editMsgId, msg, kb);
+    else await sendMessage(env, chatId, msg, kb);
+    return;
+  }
+  const buttons = [];
+  for (let i = 0; i < rows.results.length; i += 2) {
+    const row = rows.results.slice(i, i + 2).map((c) => ({
+      text: `${c.category} (${c.cnt})`,
+      callback_data: `shop:cat:${encodeURIComponent(c.category)}:0`,
+      style: "primary"
+    }));
+    buttons.push(row);
+  }
+  buttons.push([
+    { text: "\u{1F50D} \u101B\u103E\u102C\u101B\u1014\u103A", callback_data: "shop:search", style: "primary" },
+    { text: "Home", callback_data: "home:menu", style: "primary" }
+  ]);
+  const text = `<b>Categories</b>
+
+\u1021\u1019\u103B\u102D\u102F\u1038\u1021\u1005\u102C\u1038 \u101B\u103D\u1031\u1038\u1001\u103B\u101A\u103A\u1015\u102B`;
+  if (editMsgId) await editMessageText(env, chatId, editMsgId, text, { inline_keyboard: buttons });
+  else await sendMessage(env, chatId, text, { inline_keyboard: buttons });
+}
+async function showCategoryProducts(env, chatId, category, page, editMsgId) {
+  const perPage = 8;
+  const offset = Math.max(0, page) * perPage;
+  const filtered = (await getActiveProducts(env)).filter((p) => p.category === category);
+  const hasNext = filtered.length > offset + perPage;
+  const items = filtered.slice(offset, offset + perPage);
+  const buttons = items.map((p) => [
+    {
+      text: `${p.name.slice(0, 32)} \xB7 ${Math.round(p.price / 1e3)}k (${p.stock})`,
+      callback_data: `shop:prod:${p.id}`,
+      style: p.stock > 0 ? "success" : "danger"
+    }
+  ]);
+  const nav = [];
+  if (page > 0) {
+    nav.push({
+      text: "Prev",
+      callback_data: `shop:cat:${encodeURIComponent(category)}:${page - 1}`
+    });
+  }
+  if (hasNext) {
+    nav.push({
+      text: "Next",
+      callback_data: `shop:cat:${encodeURIComponent(category)}:${page + 1}`
+    });
+  }
+  if (nav.length) buttons.push(nav);
+  buttons.push([
+    { text: "Categories", callback_data: "shop:cats", style: "primary" },
+    { text: "Home", callback_data: "home:menu", style: "primary" }
+  ]);
+  const text = `<b>${escHtml(category)}</b> (Page ${page + 1})
+
+\u1015\u1005\u1039\u1005\u100A\u103A\u1038\u101B\u103D\u1031\u1038\u1001\u103B\u101A\u103A\u1015\u102B`;
+  if (editMsgId) await editMessageText(env, chatId, editMsgId, text, { inline_keyboard: buttons });
+  else await sendMessage(env, chatId, text, { inline_keyboard: buttons });
+}
+async function showProductDetail(env, chatId, productId, editMsgId) {
+  const p = (await getActiveProducts(env)).find((x) => x.id === productId);
+  if (!p) {
+    await sendMessage(env, chatId, "\u1024\u1015\u1005\u1039\u1005\u100A\u103A\u1038 \u1019\u101B\u103E\u102D\u1010\u1031\u102C\u1037\u1015\u102B\u104B", {
+      inline_keyboard: [[{ text: "Back", callback_data: "shop:cats" }]]
+    });
+    return;
+  }
+  const deliveryLabel = p.delivery_type === "stock" ? "Instant" : "5\u201315 mins";
+  const text = `<b>${escHtml(p.name)}</b>
+Price: <b>${fmtMmk(p.price)}</b>
+Stock: <b>${p.stock > 0 ? p.stock : "Out of stock"}</b>
+Warranty: ${escHtml(p.warranty || "24H Warranty")}
+Delivery: ${deliveryLabel}` + (p.description ? `
+
+${escHtml(p.description)}` : "");
+  const buttons = [];
+  if (p.stock > 0) {
+    buttons.push([{ text: "Buy Now", callback_data: `buy:qty:${p.id}`, style: "success" }]);
+  }
+  buttons.push([
+    { text: "Back", callback_data: `shop:cat:${encodeURIComponent(p.category)}:0` },
+    { text: "Home", callback_data: "home:menu", style: "primary" }
+  ]);
+  if (editMsgId) await editMessageText(env, chatId, editMsgId, text, { inline_keyboard: buttons });
+  else await sendMessage(env, chatId, text, { inline_keyboard: buttons });
+}
+async function showQuantityPicker(env, chatId, productId, editMsgId) {
+  const p = await env.DB.prepare("SELECT * FROM bot_products WHERE id = ? AND active = 1").bind(productId).first();
+  if (!p || p.stock <= 0) {
+    await sendMessage(env, chatId, "Stock \u1019\u101B\u103E\u102D\u1010\u1031\u102C\u1037\u1015\u102B\u104B");
+    return;
+  }
+  await setUserState(env, chatId, { action: "await_qty", productId });
+  const text = `<b>${escHtml(p.name)}</b>
+Unit Price: <b>${fmtMmk(p.price)}</b> \xB7 Stock: ${p.stock}
+
+\u1021\u101B\u1031\u1021\u1010\u103D\u1000\u103A (Quantity) \u101B\u103D\u1031\u1038\u1015\u102B \u101E\u102D\u102F\u1037\u1019\u101F\u102F\u1010\u103A \u1014\u1036\u1015\u102B\u1010\u103A\u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B`;
+  const kb = {
+    inline_keyboard: [
+      [
+        { text: "1", callback_data: `buy:pay:${p.id}:1:` },
+        { text: "2", callback_data: `buy:pay:${p.id}:2:` },
+        { text: "3", callback_data: `buy:pay:${p.id}:3:` },
+        { text: "5", callback_data: `buy:pay:${p.id}:5:` }
+      ],
+      [{ text: "Back", callback_data: `shop:prod:${p.id}` }]
+    ]
+  };
+  if (editMsgId) await editMessageText(env, chatId, editMsgId, text, kb);
+  else await sendMessage(env, chatId, text, kb);
+}
+async function showPaymentChoice(env, user, productId, qty, couponCode, editMsgId) {
+  if (user.state) await setUserState(env, user.telegram_id, null);
+  const p = await env.DB.prepare("SELECT * FROM bot_products WHERE id = ? AND active = 1").bind(productId).first();
+  if (!p || p.stock < qty) {
+    await sendMessage(env, user.telegram_id, `Stock \u1019\u101C\u102F\u1036\u101C\u1031\u102C\u1000\u103A\u1015\u102B (\u101C\u1000\u103A\u1000\u103B\u1014\u103A: ${p?.stock ?? 0})\u104B`);
+    return;
+  }
+  let discount = 0;
+  let appliedCode = "";
+  if (couponCode) {
+    const cp = await env.DB.prepare(
+      "SELECT * FROM bot_coupons WHERE UPPER(code) = ? AND active = 1 AND used_count < max_uses"
+    ).bind(couponCode.toUpperCase()).first();
+    if (cp) {
+      discount = Math.min(cp.discount_mmk, p.price * qty);
+      appliedCode = cp.code;
+    }
+  }
+  const total = Math.max(0, p.price * qty - discount);
+  const text = `<b>Checkout</b>
+Product: ${escHtml(p.name)}
+Quantity: ${qty}
+` + (discount > 0 ? `Coupon (${escHtml(appliedCode)}): -${fmtMmk(discount)}
+` : "") + `Total: <b>${fmtMmk(total)}</b>
+Wallet: ${fmtMmk(user.balance)}
+
+\u1004\u103D\u1031\u1001\u103B\u1031\u1014\u100A\u103A\u1038 \u101B\u103D\u1031\u1038\u1001\u103B\u101A\u103A\u1015\u102B`;
+  const payRows = [
+    [
+      { text: "MMQR", callback_data: `buy:go:${p.id}:${qty}:mmqr:${appliedCode}`, style: "primary" },
+      { text: "KBZPay", callback_data: `buy:go:${p.id}:${qty}:kpay:${appliedCode}`, style: "primary" }
+    ],
+    [
+      {
+        text: `Pay From Balance (${fmtMmk(user.balance)})`,
+        callback_data: `buy:go:${p.id}:${qty}:wallet:${appliedCode}`,
+        style: "success"
+      }
+    ],
+    appliedCode ? [] : [{ text: "Apply Coupon", callback_data: `buy:cpn:${p.id}:${qty}` }],
+    [{ text: "Back", callback_data: `shop:prod:${p.id}` }]
+  ];
+  const kb = { inline_keyboard: payRows.filter((r) => r.length > 0) };
+  if (editMsgId) await editMessageText(env, user.telegram_id, editMsgId, text, kb);
+  else await sendMessage(env, user.telegram_id, text, kb);
+}
+async function createOrderAndCheckout(env, user, productId, qty, method, couponCode) {
+  const p = await env.DB.prepare("SELECT * FROM bot_products WHERE id = ? AND active = 1").bind(productId).first();
+  if (!p || p.stock < qty) {
+    await sendMessage(env, user.telegram_id, "Stock \u1019\u101C\u102F\u1036\u101C\u1031\u102C\u1000\u103A\u1010\u1031\u102C\u1037\u1015\u102B\u104B");
+    return;
+  }
+  let discount = 0;
+  let validCoupon = null;
+  if (couponCode) {
+    const cp = await env.DB.prepare(
+      "SELECT * FROM bot_coupons WHERE UPPER(code) = ? AND active = 1 AND used_count < max_uses"
+    ).bind(couponCode.toUpperCase()).first();
+    if (cp) {
+      discount = Math.min(cp.discount_mmk, p.price * qty);
+      validCoupon = cp.code;
+    }
+  }
+  const total = Math.max(0, p.price * qty - discount);
+  const costTotal = p.cost_mmk * qty;
+  const orderNo = genCode("ORD");
+  const now = nowSec();
+  if (method === "wallet") {
+    const ok = await atomicDeductBalance(env, user.telegram_id, total);
+    if (!ok) {
+      await sendMessage(
+        env,
+        user.telegram_id,
+        `Wallet Balance \u1019\u101C\u102F\u1036\u101C\u1031\u102C\u1000\u103A\u1015\u102B\u104B
+\u101C\u102D\u102F\u1021\u1015\u103A\u1004\u103D\u1031: <b>${fmtMmk(total)}</b> | \u101C\u1000\u103A\u1000\u103B\u1014\u103A: <b>${fmtMmk(user.balance)}</b>`,
+        {
+          inline_keyboard: [
+            [{ text: "Top Up Wallet", callback_data: "wallet:home", style: "success" }],
+            [{ text: "Back", callback_data: `buy:pay:${p.id}:${qty}:${couponCode}` }]
+          ]
+        }
+      );
+      return;
+    }
+    if (validCoupon) {
+      await env.DB.prepare("UPDATE bot_coupons SET used_count = used_count + 1 WHERE code = ?").bind(validCoupon).run();
+    }
+    const res2 = await env.DB.prepare(
+      `INSERT INTO bot_orders
+        (order_no, telegram_id, username, product_id, product_name, quantity, unit_price, discount_amount, coupon_code, total_amount, cost_total, payment_method, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'wallet', 'pending_review', ?, ?)`
+    ).bind(
+      orderNo,
+      user.telegram_id,
+      user.username,
+      p.id,
+      p.name,
+      qty,
+      p.price,
+      discount,
+      validCoupon,
+      total,
+      costTotal,
+      now,
+      now
+    ).run();
+    const orderId2 = Number(res2.meta?.last_row_id);
+    await sendMessage(
+      env,
+      user.telegram_id,
+      `<b>Order Confirmed (Wallet)</b>
+Order: <code>${orderNo}</code>
+Product: ${escHtml(p.name)} x${qty}
+Paid: <b>${fmtMmk(total)}</b>
+
+Admin \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 \u1015\u1005\u1039\u1005\u100A\u103A\u1038\u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A\u104B`,
+      { inline_keyboard: [[{ text: "My Orders", callback_data: "orders:list:0" }]] }
+    );
+    await notifyAdminNewOrder(env, orderId2);
+    return;
+  }
+  if (validCoupon) {
+    await env.DB.prepare("UPDATE bot_coupons SET used_count = used_count + 1 WHERE code = ?").bind(validCoupon).run();
+  }
+  const res = await env.DB.prepare(
+    `INSERT INTO bot_orders
+      (order_no, telegram_id, username, product_id, product_name, quantity, unit_price, discount_amount, coupon_code, total_amount, cost_total, payment_method, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment', ?, ?)`
+  ).bind(
+    orderNo,
+    user.telegram_id,
+    user.username,
+    p.id,
+    p.name,
+    qty,
+    p.price,
+    discount,
+    validCoupon,
+    total,
+    costTotal,
+    method,
+    now,
+    now
+  ).run();
+  const orderId = Number(res.meta?.last_row_id);
+  const [settings] = await Promise.all([
+    getSettings(env),
+    setUserState(env, user.telegram_id, { action: "await_order_slip", orderId })
+  ]);
+  const qrFileId = method === "mmqr" ? settings.mmqr_file_id : settings.kpay_qr_file_id;
+  const accName = method === "mmqr" ? settings.mmqr_name : settings.kpay_name;
+  const phone = settings.kpay_phone || "09xxxxxxxxx";
+  const caption = `<b>Order: <code>${orderNo}</code></b>
+Product: ${escHtml(p.name)}
+Quantity: ${qty}
+Amount to send: <b><code>${total}</code> MMK</b>
+
+Method: ${method === "mmqr" ? "MMQR" : "KBZPay"}
+Name: ${escHtml(accName || "Set via /admin")}
+` + (method === "kpay" ? `Phone: <code>${escHtml(phone)}</code>
+` : "") + `
+\u1004\u103D\u1031\u101C\u103D\u103E\u1032\u1015\u103C\u102E\u1038\u1015\u102B\u1000 \u1015\u103C\u1031\u1005\u102C\u1015\u102F\u1036 \u1014\u103E\u1004\u1037\u103A \u1014\u1031\u102C\u1000\u103A\u1006\u102F\u1036\u1038 \u1046 \u101C\u102F\u1036\u1038 \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u104B`;
+  const kb = {
+    inline_keyboard: [[{ text: "Cancel Order", callback_data: `ord:cancel:${orderId}`, style: "danger" }]]
+  };
+  if (qrFileId) {
+    await sendPhoto(env, user.telegram_id, qrFileId, caption, kb);
+  } else {
+    await sendMessage(env, user.telegram_id, caption, kb);
+  }
+}
+async function notifyAdminNewOrder(env, orderId) {
+  const order = await env.DB.prepare("SELECT * FROM bot_orders WHERE id = ?").bind(orderId).first();
+  if (!order) return;
+  const adminId = (env.ADMIN_TELEGRAM_ID || "").split(",")[0]?.trim();
+  if (!adminId) return;
+  const uname = order.username ? `@${escHtml(order.username)}` : `ID ${order.telegram_id}`;
+  const methodLabel = order.payment_method === "wallet" ? "Wallet (Paid)" : order.payment_method === "mmqr" ? "MMQR" : "KBZPay";
+  const caption = `<b>New Order: ${escHtml(order.order_no)}</b>
+Customer: ${uname} (<code>${order.telegram_id}</code>)
+Product: <b>${escHtml(order.product_name)}</b> x${order.quantity}
+Total: <b>${fmtMmk(order.total_amount)}</b> (${methodLabel})
+` + (order.txn_ref ? `Ref: <code>${escHtml(order.txn_ref)}</code>` : "");
+  const kb = {
+    inline_keyboard: [
+      [
+        { text: "Approve", callback_data: `adm:ord:ok:${order.id}`, style: "success" },
+        { text: "Reject", callback_data: `adm:ord:no:${order.id}`, style: "danger" }
+      ]
+    ]
+  };
+  const sent = order.slip_file_id ? await sendPhoto(env, adminId, order.slip_file_id, caption, kb) : await sendMessage(env, adminId, caption, kb);
+  if (sent.messageId) {
+    await env.DB.prepare("UPDATE bot_orders SET admin_msg_id = ? WHERE id = ?").bind(sent.messageId, order.id).run();
+  }
+}
+async function showOrderHistory(env, chatId, page, editMsgId) {
+  const perPage = 8;
+  const offset = Math.max(0, page) * perPage;
+  const rows = await env.DB.prepare(
+    "SELECT * FROM bot_orders WHERE telegram_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?"
+  ).bind(chatId, perPage + 1, offset).all();
+  const hasNext = rows.results.length > perPage;
+  const items = rows.results.slice(0, perPage);
+  if (!items.length) {
+    const kb = {
+      inline_keyboard: [
+        [{ text: "\u{1F6CD} \u101D\u101A\u103A\u101A\u1030\u101B\u1014\u103A", callback_data: "shop:cats", style: "primary" }],
+        [{ text: "Home", callback_data: "home:menu", style: "primary" }]
+      ]
+    };
+    const msg = "Order \u1019\u103E\u1010\u103A\u1010\u1019\u103A\u1038 \u1019\u101B\u103E\u102D\u101E\u1031\u1038\u1015\u102B\u104B";
+    if (editMsgId) await editMessageText(env, chatId, editMsgId, msg, kb);
+    else await sendMessage(env, chatId, msg, kb);
+    return;
+  }
+  const tag = (s) => s === "delivered" ? "[OK]" : s === "rejected" || s === "cancelled" ? "[X]" : "[..]";
+  const buttons = items.map((o) => [
+    {
+      text: `${tag(o.status)} ${o.order_no} \xB7 ${o.product_name.slice(0, 22)}`,
+      callback_data: `orders:view:${o.id}`
+    }
+  ]);
+  const nav = [];
+  if (page > 0) nav.push({ text: "Prev", callback_data: `orders:list:${page - 1}` });
+  if (hasNext) nav.push({ text: "Next", callback_data: `orders:list:${page + 1}` });
+  if (nav.length) buttons.push(nav);
+  buttons.push([{ text: "Home", callback_data: "home:menu", style: "primary" }]);
+  const text = `<b>My Orders</b>
+
+\u1021\u101E\u1031\u1038\u1005\u102D\u1010\u103A\u1000\u103C\u100A\u1037\u103A\u101B\u1014\u103A Order \u1000\u102D\u102F \u1014\u103E\u102D\u1015\u103A\u1015\u102B`;
+  if (editMsgId) await editMessageText(env, chatId, editMsgId, text, { inline_keyboard: buttons });
+  else await sendMessage(env, chatId, text, { inline_keyboard: buttons });
+}
+async function showOrderDetail(env, chatId, orderId, editMsgId) {
+  const o = await env.DB.prepare("SELECT * FROM bot_orders WHERE id = ? AND telegram_id = ?").bind(orderId, chatId).first();
+  if (!o) return;
+  const prod = await env.DB.prepare("SELECT warranty, usage_guide FROM bot_products WHERE id = ?").bind(o.product_id).first();
+  let text = `<b>${escHtml(o.order_no)}</b>
+Product: ${escHtml(o.product_name)} x${o.quantity}
+Total: <b>${fmtMmk(o.total_amount)}</b>
+Status: <b>${escHtml(o.status.toUpperCase())}</b>`;
+  if (o.delivered_key) {
+    text += `
+
+<b>Account / Key:</b>
+<code>${escHtml(o.delivered_key)}</code>`;
+    if (prod?.warranty) text += `
+
+Warranty: ${escHtml(prod.warranty)}`;
+    if (prod?.usage_guide) text += `
+
+<b>\u1021\u101E\u102F\u1036\u1038\u1015\u103C\u102F\u1014\u100A\u103A\u1038:</b>
+${escHtml(prod.usage_guide)}`;
+  } else if (o.reject_reason) {
+    text += `
+
+Reason: ${escHtml(o.reject_reason)}`;
+  }
+  const kb = {
+    inline_keyboard: [
+      [{ text: "Back to Orders", callback_data: "orders:list:0", style: "primary" }],
+      [{ text: "Home", callback_data: "home:menu", style: "primary" }]
+    ]
+  };
+  if (editMsgId) await editMessageText(env, chatId, editMsgId, text, kb);
+  else await sendMessage(env, chatId, text, kb);
+}
+async function showWalletHome(env, user, editMsgId) {
+  const text = `<b>Wallet</b>
+ID: <code>${user.telegram_id}</code>
+Balance: <b>${fmtMmk(user.balance)}</b>`;
+  const kb = {
+    inline_keyboard: [
+      [
+        { text: "Top Up (MMQR)", callback_data: "wallet:topup:mmqr", style: "success" },
+        { text: "Top Up (KBZPay)", callback_data: "wallet:topup:kpay", style: "primary" }
+      ],
+      [{ text: "Home", callback_data: "home:menu", style: "primary" }]
+    ]
+  };
+  if (editMsgId) await editMessageText(env, user.telegram_id, editMsgId, text, kb);
+  else await sendMessage(env, user.telegram_id, text, kb);
+}
+async function handleSearchQuery(env, chatId, keyword) {
+  const q = keyword.trim();
+  if (!q) {
+    await sendMessage(env, chatId, "\u101B\u103E\u102C\u1001\u103B\u1004\u103A\u1010\u1032\u1037 Product \u1014\u102C\u1019\u100A\u103A \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B (\u1025\u1015\u1019\u102C: <code>canva</code>)");
+    return;
+  }
+  const ql = q.toLowerCase();
+  const matched = (await getActiveProducts(env)).filter(
+    (p) => p.name.toLowerCase().includes(ql) || p.category.toLowerCase().includes(ql) || (p.description || "").toLowerCase().includes(ql)
+  ).slice(0, 12);
+  const rows = { results: matched };
+  if (!rows.results.length) {
+    await sendMessage(env, chatId, `"<b>${escHtml(q)}</b>" \u1019\u1010\u103D\u1031\u1037\u1015\u102B\u104B`, {
+      inline_keyboard: [
+        [{ text: "\u{1F6CD} \u101D\u101A\u103A\u101A\u1030\u101B\u1014\u103A", callback_data: "shop:cats", style: "primary" }],
+        [{ text: "Home", callback_data: "home:menu", style: "primary" }]
+      ]
+    });
+    return;
+  }
+  const buttons = rows.results.map((p) => [
+    {
+      text: `${p.name.slice(0, 32)} \xB7 ${Math.round(p.price / 1e3)}k`,
+      callback_data: `shop:prod:${p.id}`,
+      style: p.stock > 0 ? "success" : "danger"
+    }
+  ]);
+  buttons.push([{ text: "Home", callback_data: "home:menu", style: "primary" }]);
+  await sendMessage(
+    env,
+    chatId,
+    `<b>Search: ${escHtml(q)}</b> (${rows.results.length})`,
+    { inline_keyboard: buttons }
+  );
+}
+async function handleCustomerCallback(env, cb, user, settings) {
+  const data = cb.data || "";
+  const msgId = cb.message?.message_id;
+  if (data === "home:menu") {
+    if (!await ensureChannelJoined(env, user.telegram_id, settings)) return true;
+    await showMainMenu(env, user, settings, msgId);
+    return true;
+  }
+  if (data === "shop:cats") {
+    if (!await ensureChannelJoined(env, user.telegram_id, settings)) return true;
+    await showCategories(env, user.telegram_id, msgId);
+    return true;
+  }
+  if (data.startsWith("shop:cat:")) {
+    const parts = data.split(":");
+    const cat = decodeURIComponent(parts[2] || "");
+    const page = Number(parts[3] || 0);
+    await showCategoryProducts(env, user.telegram_id, cat, page, msgId);
+    return true;
+  }
+  if (data.startsWith("shop:prod:")) {
+    const pid = Number(data.split(":")[2]);
+    await showProductDetail(env, user.telegram_id, pid, msgId);
+    return true;
+  }
+  if (data === "shop:search") {
+    await setUserState(env, user.telegram_id, { action: "await_search" });
+    await sendMessage(
+      env,
+      user.telegram_id,
+      "\u101B\u103E\u102C\u1001\u103B\u1004\u103A\u1010\u1032\u1037 Product \u1014\u102C\u1019\u100A\u103A \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B (\u1025\u1015\u1019\u102C: <code>gpt</code>, <code>canva</code>):",
+      { inline_keyboard: [[{ text: "Cancel", callback_data: "home:menu", style: "danger" }]] }
+    );
+    return true;
+  }
+  if (data.startsWith("buy:qty:")) {
+    const pid = Number(data.split(":")[2]);
+    await showQuantityPicker(env, user.telegram_id, pid, msgId);
+    return true;
+  }
+  if (data.startsWith("buy:pay:")) {
+    const parts = data.split(":");
+    const pid = Number(parts[2]);
+    const qty = Math.max(1, Number(parts[3] || 1));
+    const cpn = parts[4] || "";
+    await showPaymentChoice(env, user, pid, qty, cpn, msgId);
+    return true;
+  }
+  if (data.startsWith("buy:cpn:")) {
+    const parts = data.split(":");
+    const pid = Number(parts[2]);
+    const qty = Math.max(1, Number(parts[3] || 1));
+    await setUserState(env, user.telegram_id, { action: "await_coupon", productId: pid, qty });
+    await sendMessage(env, user.telegram_id, "Coupon Code \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B:", {
+      inline_keyboard: [[{ text: "Skip", callback_data: `buy:pay:${pid}:${qty}:` }]]
+    });
+    return true;
+  }
+  if (data.startsWith("buy:go:")) {
+    const parts = data.split(":");
+    const pid = Number(parts[2]);
+    const qty = Math.max(1, Number(parts[3] || 1));
+    const method = parts[4] || "kpay";
+    const cpn = parts[5] || "";
+    await createOrderAndCheckout(env, user, pid, qty, method, cpn);
+    return true;
+  }
+  if (data.startsWith("ord:cancel:")) {
+    const oid = Number(data.split(":")[2]);
+    await env.DB.prepare(
+      "UPDATE bot_orders SET status = 'cancelled', updated_at = ? WHERE id = ? AND telegram_id = ? AND status = 'pending_payment'"
+    ).bind(nowSec(), oid, user.telegram_id).run();
+    await setUserState(env, user.telegram_id, null);
+    await showMainMenu(env, user, settings);
+    return true;
+  }
+  if (data.startsWith("orders:list:")) {
+    const page = Number(data.split(":")[2] || 0);
+    await showOrderHistory(env, user.telegram_id, page, msgId);
+    return true;
+  }
+  if (data.startsWith("orders:view:")) {
+    const oid = Number(data.split(":")[2]);
+    await showOrderDetail(env, user.telegram_id, oid, msgId);
+    return true;
+  }
+  if (data === "wallet:home") {
+    await showWalletHome(env, user, msgId);
+    return true;
+  }
+  if (data.startsWith("wallet:topup:")) {
+    const method = data.split(":")[2];
+    await setUserState(env, user.telegram_id, { action: "await_topup_amount", method });
+    await sendMessage(
+      env,
+      user.telegram_id,
+      "\u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A\u1019\u100A\u1037\u103A \u1015\u1019\u102C\u100F (MMK) \u101B\u103D\u1031\u1038\u1015\u102B \u101E\u102D\u102F\u1037\u1019\u101F\u102F\u1010\u103A \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B:",
+      {
+        inline_keyboard: [
+          [
+            { text: "10,000", callback_data: `wallet:amt:${method}:10000` },
+            { text: "30,000", callback_data: `wallet:amt:${method}:30000` }
+          ],
+          [
+            { text: "50,000", callback_data: `wallet:amt:${method}:50000` },
+            { text: "100,000", callback_data: `wallet:amt:${method}:100000` }
+          ],
+          [{ text: "Back", callback_data: "wallet:home" }]
+        ]
+      }
+    );
+    return true;
+  }
+  if (data.startsWith("wallet:amt:")) {
+    const parts = data.split(":");
+    const method = parts[2];
+    const amount = Number(parts[3] || 0);
+    await sendTopupPaymentScreen(env, user, method, amount, settings);
+    return true;
+  }
+  if (data === "sup:ai") {
+    if (settings.ai_enabled === "0") {
+      await sendMessage(env, user.telegram_id, "AI Support \u101A\u102C\u101A\u102E\u1015\u102D\u1010\u103A\u1011\u102C\u1038\u1015\u102B\u101E\u100A\u103A\u104B Admin \u1006\u102E \u1010\u102D\u102F\u1000\u103A\u101B\u102D\u102F\u1000\u103A\u1019\u1031\u1038\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u101E\u100A\u103A\u104B");
+      return true;
+    }
+    await setUserState(env, user.telegram_id, { action: "ai_chat" });
+    await sendMessage(
+      env,
+      user.telegram_id,
+      "<b>\u1021\u1000\u1030\u1021\u100A\u102E / FAQ</b>\n\u1008\u1031\u1038\u1014\u103E\u102F\u1014\u103A\u1038\u1014\u1032\u1037 \u1015\u1005\u1039\u1005\u100A\u103A\u1038\u1021\u1000\u103C\u1031\u102C\u1004\u103A\u1038 \u1019\u1031\u1038\u1001\u103B\u1004\u103A\u1010\u102C \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B:",
+      {
+        inline_keyboard: [
+          [{ text: "\u{1F4AC} Support", callback_data: "sup:live", style: "success" }],
+          [{ text: "Home", callback_data: "home:menu", style: "primary" }]
+        ]
+      }
+    );
+    return true;
+  }
+  if (data === "sup:live") {
+    await setUserState(env, user.telegram_id, { action: "live_chat" });
+    const adminUname = (settings.admin_username || "").replace(/^@/, "");
+    const kb = {
+      inline_keyboard: [
+        ...adminUname ? [[{ text: `@${adminUname}`, url: `https://t.me/${adminUname}` }]] : [],
+        [{ text: "Home", callback_data: "home:menu", style: "primary" }]
+      ]
+    };
+    await sendMessage(
+      env,
+      user.telegram_id,
+      "<b>Admin Live Chat</b>\n\u1019\u1031\u1038\u1001\u103B\u1004\u103A\u1010\u1032\u1037\u1005\u102C \u101E\u102D\u102F\u1037\u1019\u101F\u102F\u1010\u103A \u1015\u102F\u1036 \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:",
+      kb
+    );
+    return true;
+  }
+  return false;
+}
+async function sendTopupPaymentScreen(env, user, method, amount, settings) {
+  if (amount < 1e3) {
+    await sendMessage(env, user.telegram_id, "\u1021\u1014\u100A\u103A\u1038\u1006\u102F\u1036\u1038 1,000 MMK \u1016\u103C\u100A\u1037\u103A\u101B\u1015\u102B\u1019\u100A\u103A\u104B");
+    return;
+  }
+  await setUserState(env, user.telegram_id, { action: "await_topup_slip", amount, method });
+  const qrFileId = method === "mmqr" ? settings.mmqr_file_id : settings.kpay_qr_file_id;
+  const accName = method === "mmqr" ? settings.mmqr_name : settings.kpay_name;
+  const phone = settings.kpay_phone || "09xxxxxxxxx";
+  const caption = `<b>Wallet Top-Up</b>
+Amount: <b><code>${amount}</code> MMK</b>
+Method: ${method === "mmqr" ? "MMQR" : "KBZPay"}
+Name: ${escHtml(accName || "Set via /admin")}
+` + (method === "kpay" ? `Phone: <code>${escHtml(phone)}</code>
+` : "") + `
+\u1004\u103D\u1031\u101C\u103D\u103E\u1032\u1015\u103C\u102E\u1038\u1015\u102B\u1000 \u1015\u103C\u1031\u1005\u102C\u1015\u102F\u1036 \u1014\u103E\u1004\u1037\u103A \u1014\u1031\u102C\u1000\u103A\u1006\u102F\u1036\u1038 \u1046 \u101C\u102F\u1036\u1038 \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u104B`;
+  const kb = {
+    inline_keyboard: [[{ text: "Cancel", callback_data: "home:menu", style: "danger" }]]
+  };
+  if (qrFileId) await sendPhoto(env, user.telegram_id, qrFileId, caption, kb);
+  else await sendMessage(env, user.telegram_id, caption, kb);
+}
+async function handleCustomerStateMessage(env, msg, user, state, settings) {
+  const text = (msg.text || msg.caption || "").trim();
+  const photoId = msg.photo?.length ? msg.photo[msg.photo.length - 1].file_id : void 0;
+  if (state.action === "await_qty") {
+    const qty = Number(text.replace(/[^0-9]/g, ""));
+    if (!Number.isInteger(qty) || qty < 1 || qty > 100) {
+      await sendMessage(env, user.telegram_id, "1 \u1019\u103E 100 \u1021\u1010\u103D\u1004\u103A\u1038 \u1014\u1036\u1015\u102B\u1010\u103A\u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B\u104B");
+      return true;
+    }
+    await showPaymentChoice(env, user, state.productId, qty, "");
+    return true;
+  }
+  if (state.action === "await_coupon") {
+    await showPaymentChoice(env, user, state.productId, state.qty, text.toUpperCase());
+    return true;
+  }
+  if (state.action === "await_search") {
+    await setUserState(env, user.telegram_id, null);
+    await handleSearchQuery(env, user.telegram_id, text);
+    return true;
+  }
+  if (state.action === "await_order_slip") {
+    const slipFileId = photoId || state.slipFileId;
+    const refMatch = text.match(/[A-Za-z0-9]{4,24}/);
+    const txnRef = refMatch ? refMatch[0].toUpperCase() : "";
+    if (photoId && !txnRef) {
+      await setUserState(env, user.telegram_id, {
+        action: "await_order_slip",
+        orderId: state.orderId,
+        slipFileId: photoId
+      });
+      await sendMessage(env, user.telegram_id, "\u1015\u103C\u1031\u1005\u102C\u1014\u1031\u102C\u1000\u103A\u1006\u102F\u1036\u1038 \u1046 \u101C\u102F\u1036\u1038 (Transaction ID) \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B:");
+      return true;
+    }
+    if (!txnRef) {
+      await sendMessage(env, user.telegram_id, "\u1015\u103C\u1031\u1005\u102C\u1015\u102F\u1036 \u1014\u103E\u1004\u1037\u103A \u1014\u1031\u102C\u1000\u103A\u1006\u102F\u1036\u1038 \u1046 \u101C\u102F\u1036\u1038 \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u104B");
+      return true;
+    }
+    if (await isDuplicateTxnRef(env, txnRef)) {
+      await sendMessage(
+        env,
+        user.telegram_id,
+        `Ref <code>${escHtml(txnRef)}</code> \u1000\u102D\u102F \u1021\u101B\u1004\u103A\u1000 \u101E\u102F\u1036\u1038\u1015\u103C\u102E\u1038\u101E\u102C\u1038\u1016\u103C\u1005\u103A\u1014\u1031\u1015\u102B\u101E\u100A\u103A\u104B \u1004\u103D\u1031\u101C\u103D\u103E\u1032\u1021\u101E\u1005\u103A\u104F \u1014\u1031\u102C\u1000\u103A\u1006\u102F\u1036\u1038 \u1046 \u101C\u102F\u1036\u1038 \u1015\u103C\u1014\u103A\u1015\u102D\u102F\u1037\u1015\u102B\u104B`
+      );
+      return true;
+    }
+    await env.DB.prepare(
+      "UPDATE bot_orders SET slip_file_id = COALESCE(?, slip_file_id), txn_ref = ?, status = 'pending_review', updated_at = ? WHERE id = ? AND telegram_id = ?"
+    ).bind(slipFileId ?? null, txnRef, nowSec(), state.orderId, user.telegram_id).run();
+    await setUserState(env, user.telegram_id, null);
+    await sendMessage(
+      env,
+      user.telegram_id,
+      `<b>Slip Received</b>
+Ref: <code>${escHtml(txnRef)}</code>
+Admin \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 \u1015\u1005\u1039\u1005\u100A\u103A\u1038\u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A\u104B`,
+      { inline_keyboard: [[{ text: "My Orders", callback_data: "orders:list:0" }]] }
+    );
+    await notifyAdminNewOrder(env, state.orderId);
+    return true;
+  }
+  if (state.action === "await_topup_amount") {
+    const amount = Number(text.replace(/[^0-9]/g, ""));
+    if (!Number.isInteger(amount) || amount < 1e3) {
+      await sendMessage(env, user.telegram_id, "\u1021\u1014\u100A\u103A\u1038\u1006\u102F\u1036\u1038 1,000 MMK \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B (\u1025\u1015\u1019\u102C: 20000)\u104B");
+      return true;
+    }
+    await sendTopupPaymentScreen(env, user, state.method, amount, settings);
+    return true;
+  }
+  if (state.action === "await_topup_slip") {
+    const slipFileId = photoId || state.slipFileId;
+    const refMatch = text.match(/[A-Za-z0-9]{4,24}/);
+    const txnRef = refMatch ? refMatch[0].toUpperCase() : "";
+    if (photoId && !txnRef) {
+      await setUserState(env, user.telegram_id, { ...state, slipFileId: photoId });
+      await sendMessage(env, user.telegram_id, "\u1015\u103C\u1031\u1005\u102C\u1014\u1031\u102C\u1000\u103A\u1006\u102F\u1036\u1038 \u1046 \u101C\u102F\u1036\u1038 (Transaction ID) \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B:");
+      return true;
+    }
+    if (!txnRef) {
+      await sendMessage(env, user.telegram_id, "\u1015\u103C\u1031\u1005\u102C\u1015\u102F\u1036 \u1014\u103E\u1004\u1037\u103A \u1014\u1031\u102C\u1000\u103A\u1006\u102F\u1036\u1038 \u1046 \u101C\u102F\u1036\u1038 \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u104B");
+      return true;
+    }
+    if (await isDuplicateTxnRef(env, txnRef)) {
+      await sendMessage(env, user.telegram_id, `Ref <code>${escHtml(txnRef)}</code> \u1000\u102D\u102F \u101E\u102F\u1036\u1038\u1015\u103C\u102E\u1038\u101E\u102C\u1038\u1016\u103C\u1005\u103A\u1014\u1031\u1015\u102B\u101E\u100A\u103A\u104B`);
+      return true;
+    }
+    const topupNo = genCode("TOP");
+    const now = nowSec();
+    const res = await env.DB.prepare(
+      `INSERT INTO bot_topups
+        (topup_no, telegram_id, username, amount, payment_method, txn_ref, slip_file_id, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_review', ?, ?)`
+    ).bind(
+      topupNo,
+      user.telegram_id,
+      user.username,
+      state.amount,
+      state.method,
+      txnRef,
+      slipFileId ?? null,
+      now,
+      now
+    ).run();
+    const topupId = Number(res.meta?.last_row_id);
+    await setUserState(env, user.telegram_id, null);
+    await sendMessage(
+      env,
+      user.telegram_id,
+      `<b>Top-Up Submitted</b>
+ID: <code>${topupNo}</code>
+Amount: <b>${fmtMmk(state.amount)}</b>
+Admin \u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038 Wallet \u1011\u1032 \u1011\u100A\u1037\u103A\u1015\u1031\u1038\u1015\u102B\u1019\u100A\u103A\u104B`
+    );
+    const adminId = (env.ADMIN_TELEGRAM_ID || "").split(",")[0]?.trim();
+    if (adminId) {
+      const uname = user.username ? `@${escHtml(user.username)}` : `ID ${user.telegram_id}`;
+      const caption = `<b>Top-Up: ${topupNo}</b>
+Customer: ${uname} (<code>${user.telegram_id}</code>)
+Amount: <b>${fmtMmk(state.amount)}</b> (${state.method.toUpperCase()})
+Ref: <code>${escHtml(txnRef)}</code>`;
+      const kb = {
+        inline_keyboard: [
+          [
+            { text: "Approve", callback_data: `adm:top:ok:${topupId}`, style: "success" },
+            { text: "Reject", callback_data: `adm:top:no:${topupId}`, style: "danger" }
+          ]
+        ]
+      };
+      const sent = slipFileId ? await sendPhoto(env, adminId, slipFileId, caption, kb) : await sendMessage(env, adminId, caption, kb);
+      if (sent.messageId) {
+        await env.DB.prepare("UPDATE bot_topups SET admin_msg_id = ? WHERE id = ?").bind(sent.messageId, topupId).run();
+      }
+    }
+    return true;
+  }
+  if (state.action === "ai_chat") {
+    const answer = await askAiSupport(
+      env,
+      text || "Hello",
+      settings.store_name || "TM-Tech Store",
+      settings.admin_username || ""
+    );
+    await sendMessage(env, user.telegram_id, escHtml(answer), {
+      inline_keyboard: [
+        [{ text: "\u{1F4AC} Support", callback_data: "sup:live", style: "success" }],
+        [{ text: "Home", callback_data: "home:menu", style: "primary" }]
+      ]
+    });
+    return true;
+  }
+  if (state.action === "live_chat") {
+    const adminId = (env.ADMIN_TELEGRAM_ID || "").split(",")[0]?.trim();
+    if (adminId) {
+      const uname = user.username ? `@${escHtml(user.username)}` : escHtml(user.first_name || "Customer");
+      const header = `<b>Message from ${uname}</b> (<code>${user.telegram_id}</code>)
+
+${escHtml(text)}`;
+      const sent = photoId ? await sendPhoto(env, adminId, photoId, header) : await sendMessage(env, adminId, header);
+      if (sent.messageId) {
+        await env.DB.prepare(
+          "INSERT OR REPLACE INTO bot_support_messages (telegram_id, admin_msg_id, created_at) VALUES (?, ?, ?)"
+        ).bind(user.telegram_id, sent.messageId, nowSec()).run();
+      }
+    }
+    await sendMessage(env, user.telegram_id, "Admin \u1006\u102E \u1015\u102D\u102F\u1037\u1015\u103C\u102E\u1038\u1015\u102B\u1015\u103C\u102E\u104B", {
+      inline_keyboard: [[{ text: "Home", callback_data: "home:menu", style: "primary" }]]
+    });
+    return true;
+  }
+  return false;
+}
+
+// src/supplier.ts
+var BRAND_RULES = [
+  ["ChatGPT", /\b(chatgpt|gpt|openai)\b/i],
+  ["Gemini", /\b(gemini|google ai|google one)\b/i],
+  ["Claude", /\b(claude|anthropic)\b/i],
+  ["CapCut", /\bcapcut\b/i],
+  ["Canva", /\bcanva\b/i],
+  ["VPN", /\b(vpn|nordvpn|expressvpn|surfshark|outline|v2ray|warp|mullvad)\b/i],
+  ["Netflix", /\bnetflix\b/i],
+  ["Spotify", /\bspotify\b/i],
+  ["YouTube", /\b(youtube|yt premium)\b/i],
+  ["Adobe", /\b(adobe|photoshop|creative cloud|premiere)\b/i],
+  ["Midjourney", /\bmidjourney\b/i],
+  ["ElevenLabs", /\b(elevenlabs|11\s*labs)\b/i],
+  ["Cursor", /\bcursor\b/i],
+  ["Perplexity", /\bperplexity\b/i],
+  ["Notion", /\bnotion\b/i],
+  ["Telegram", /\b(telegram|tg premium)\b/i],
+  ["Microsoft", /\b(office 365|microsoft 365|windows|copilot)\b/i]
+];
+function detectBrandCategory(name, rawCategory) {
+  const hay = `${rawCategory ?? ""} ${name}`;
+  for (const [brand, re] of BRAND_RULES) {
+    if (re.test(hay)) return brand;
+  }
+  const clean = (rawCategory ?? "").trim();
+  if (clean && clean.length <= 24) return clean;
+  return "Other";
+}
+function calcMmkPrice(usd, fxRate, profitMmk) {
+  const raw = usd * fxRate + profitMmk;
+  return Math.max(1e3, Math.ceil(raw / 1e3) * 1e3);
+}
+var DOCS_URL_RE = /\/(swagger|docs|redoc|api-docs|documentation|wiki|readme|guide|help)(\/|$|\?)/i;
+var IGNORE_HOST_RE = /(^|\.)(t\.me|telegram\.me|telegram\.org|youtube\.com|youtu\.be|facebook\.com|instagram\.com|tiktok\.com)$/i;
+function isDocsOrSocialUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (IGNORE_HOST_RE.test(u.hostname)) return true;
+    return DOCS_URL_RE.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+function cleanShopName(raw) {
+  const s = raw.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "").replace(/\s*[-–—|·•]+\s*(account|social|bot|official|shop|store).*$/i, "").replace(/\s+/g, " ").trim();
+  return s.slice(0, 32) || raw.trim().slice(0, 32);
+}
+function extractForwardName(msg) {
+  if (!msg) return "";
+  const fo = msg.forward_origin;
+  if (fo) {
+    if (fo.sender_user) {
+      const full = [fo.sender_user.first_name, fo.sender_user.last_name].filter(Boolean).join(" ").trim();
+      if (full) return cleanShopName(full);
+      if (fo.sender_user.username) return cleanShopName(fo.sender_user.username);
+    }
+    if (fo.chat?.title) return cleanShopName(fo.chat.title);
+    if (fo.sender_chat?.title) return cleanShopName(fo.sender_chat.title);
+    if (fo.sender_user_name) return cleanShopName(fo.sender_user_name);
+  }
+  if (msg.forward_from) {
+    const full = [msg.forward_from.first_name, msg.forward_from.last_name].filter(Boolean).join(" ").trim();
+    if (full) return cleanShopName(full);
+    if (msg.forward_from.username) return cleanShopName(msg.forward_from.username);
+  }
+  if (msg.forward_from_chat?.title) return cleanShopName(msg.forward_from_chat.title);
+  if (msg.forward_sender_name) return cleanShopName(msg.forward_sender_name);
+  return "";
+}
+function isForwardedMessage(msg) {
+  return Boolean(
+    msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name
+  );
+}
+function extractAllTextWithLinks(msg) {
+  const base = (msg.text || msg.caption || "").trim();
+  const entities = [...msg.entities || [], ...msg.caption_entities || []];
+  const hiddenUrls = [];
+  for (const e of entities) {
+    if (e.url && !base.includes(e.url)) hiddenUrls.push(e.url);
+  }
+  return hiddenUrls.length ? `${base}
+${hiddenUrls.join("\n")}` : base;
+}
+function isLikelySupplierForward(msg) {
+  if (!isForwardedMessage(msg)) return false;
+  const text = extractAllTextWithLinks(msg);
+  if (text.length < 12) return false;
+  if (/\b(psk_|tgb_)[A-Za-z0-9_\-]{8,}/i.test(text)) return true;
+  const hasApiWord = /\b(api[\s_-]?key|api[\s_-]?link|api[\s_-]?token|api[\s_-]?url|swagger|openapi|bearer|x-api-key|endpoint)\b/i.test(text);
+  const hasUrlOrPath = /https?:\/\/[^\s]+|GET\s+\/[a-z0-9_/-]+/i.test(text);
+  return hasApiWord && hasUrlOrPath;
+}
+function extractUrls(text) {
+  const matches = text.match(/https?:\/\/[^\s<>"'`)\]}]+/g) || [];
+  const clean = matches.map((u) => u.replace(/[),.;:!\]}>]+$/, ""));
+  return [...new Set(clean)];
+}
+function extractProductsPathFromText(text) {
+  const getMatches = [...text.matchAll(/\bGET\s+(\/[A-Za-z0-9_\-./]+)/gi)].map((m) => m[1]);
+  const preferredGet = getMatches.find(
+    (p) => /(product|item|service|catalog|stock|good|package|plan|list)/i.test(p)
+  );
+  if (preferredGet) return preferredGet;
+  if (getMatches.length) return getMatches[0];
+  const pathMatch = text.match(
+    /(?:^|[\s`"'(-])(\/(?:api\/)?(?:v\d+\/)?[A-Za-z0-9_\-/]*(?:products|items|services|catalog|goods|packages|list)[A-Za-z0-9_\-/]*)/i
+  );
+  return pathMatch ? pathMatch[1] : null;
+}
+function extractApiKeyFromText(text, urls) {
+  const known = text.match(/\b((?:psk|tgb|sk|pk|ak|api|key|tok)_[A-Za-z0-9_\-]{10,200})\b/i);
+  if (known) return known[1];
+  let stripped = text;
+  for (const u of urls) stripped = stripped.split(u).join(" ");
+  stripped = stripped.replace(/\b(?:GET|POST|PUT|DELETE)\s+\/[A-Za-z0-9_\-./]+/gi, " ");
+  const labeled = stripped.match(
+    /(?:your\s+)?(?:api[\s_-]?key|api[\s_-]?token|access[\s_-]?token|auth[\s_-]?token|secret[\s_-]?key|bearer|token|key)\s*(?:is)?\s*[:=\n]+\s*["'`]?([A-Za-z0-9_\-.:]{12,240})["'`]?/i
+  );
+  if (labeled && !/^(https?|true|false|null|none|your|tap|copy|full|list)$/i.test(labeled[1])) {
+    return labeled[1];
+  }
+  const tokens = stripped.match(/\b[A-Za-z0-9_\-]{20,240}\b/g) || [];
+  const goodToken = tokens.find((t) => /[0-9]/.test(t) && /[a-zA-Z]/.test(t));
+  if (goodToken) return goodToken;
+  const hexToken = tokens.find((t) => /^[a-f0-9]{24,}$/i.test(t));
+  return hexToken || "";
+}
+function hostDisplayName(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    const h = u.hostname.replace(/^(www|api)\./i, "").split(".")[0] || "Supplier";
+    return h.charAt(0).toUpperCase() + h.slice(1);
+  } catch {
+    return "Supplier";
+  }
+}
+function parseSupplierInput(raw, forwardName = "") {
+  const text = raw.trim();
+  if (!text) return null;
+  if (text.includes("|") && !text.includes("\n")) {
+    const parts = text.split("|").map((s) => s.trim());
+    if (parts.length >= 2 && parts[1].startsWith("http")) {
+      return {
+        name: parts[0] || forwardName || hostDisplayName(parts[1]),
+        baseUrl: parts[1],
+        apiKey: parts[2] || "",
+        authHeader: "AUTO"
+      };
+    }
+  }
+  const urls = extractUrls(text);
+  const nonSocialUrls = urls.filter((u) => {
+    try {
+      return !IGNORE_HOST_RE.test(new URL(u).hostname);
+    } catch {
+      return false;
+    }
+  });
+  const docsUrl = nonSocialUrls.find((u) => isDocsOrSocialUrl(u));
+  const apiUrl = nonSocialUrls.find((u) => !isDocsOrSocialUrl(u));
+  const relPath = extractProductsPathFromText(text);
+  const apiKey = extractApiKeyFromText(text, urls);
+  if (/^psk_/i.test(apiKey)) {
+    let baseUrl = "https://api.prodseller.com/v1/products";
+    if (apiUrl) {
+      try {
+        const u = new URL(apiUrl);
+        baseUrl = u.pathname && u.pathname !== "/" ? apiUrl : `${u.origin}/v1/products`;
+      } catch {
+      }
+    } else if (docsUrl && relPath) {
+      try {
+        baseUrl = `${new URL(docsUrl).origin}${relPath}`;
+      } catch {
+      }
+    }
+    return {
+      name: forwardName || "ProdSeller",
+      baseUrl,
+      apiKey,
+      authHeader: "X-API-Key",
+      docsUrl
+    };
+  }
+  if (/^tgb_/i.test(apiKey)) {
+    let baseUrl = "https://canboso.com/api/v2/telegram-buyer/products";
+    const refUrl = apiUrl || docsUrl;
+    if (refUrl) {
+      try {
+        const u = new URL(refUrl);
+        if (relPath) {
+          baseUrl = `${u.origin}${relPath}`;
+        } else if (apiUrl && u.pathname && u.pathname !== "/") {
+          baseUrl = apiUrl;
+        } else {
+          baseUrl = `${u.origin}/api/v2/telegram-buyer/products`;
+        }
+      } catch {
+      }
+    }
+    return {
+      name: forwardName || "Canboso",
+      baseUrl,
+      apiKey,
+      authHeader: "QUERY:key",
+      docsUrl
+    };
+  }
+  const primaryUrl = apiUrl || docsUrl;
+  if (primaryUrl) {
+    let finalUrl = primaryUrl;
+    let authHeader = "AUTO";
+    try {
+      const u = new URL(primaryUrl);
+      if (isDocsOrSocialUrl(primaryUrl)) {
+        finalUrl = relPath ? `${u.origin}${relPath}` : `${u.origin}/api/v1/products`;
+      } else if ((u.pathname === "/" || !u.pathname) && relPath) {
+        finalUrl = `${u.origin}${relPath}`;
+      }
+      if (u.hostname.includes("prodseller.com")) {
+        if (u.pathname === "/" || !u.pathname) finalUrl = `${u.origin}/v1/products`;
+        authHeader = "X-API-Key";
+      } else if (u.hostname.includes("canboso.com")) {
+        if (u.pathname === "/" || !u.pathname || isDocsOrSocialUrl(primaryUrl)) {
+          finalUrl = `${u.origin}/api/v2/telegram-buyer/products`;
+        }
+        authHeader = "QUERY:key";
+      }
+    } catch {
+    }
+    return {
+      name: forwardName || hostDisplayName(primaryUrl),
+      baseUrl: finalUrl,
+      apiKey,
+      authHeader,
+      docsUrl
+    };
+  }
+  return null;
+}
+async function aiParseSupplierMessage(env, rawText, forwardName) {
+  if (!env.AI) return null;
+  try {
+    const res = await env.AI.run("@cf/meta/llama-3.1-8b-instruct-fast", {
+      messages: [
+        {
+          role: "system",
+          content: 'Extract supplier API connection info from a forwarded Telegram message. Return ONLY valid JSON with keys: name, base_url, products_path, api_key, auth_hint (auth_hint one of: "AUTO", "X-API-Key", "Bearer", "QUERY:key", "QUERY:api_key", "POST_SMM"). Never put a /swagger or /docs URL as base_url if a real products endpoint path is listed; combine origin + products_path into base_url. If no URL is found, return {}.'
+        },
+        { role: "user", content: rawText.slice(0, 2e3) }
+      ],
+      max_tokens: 220
+    });
+    const out = (res?.response || "").trim();
+    const jsonMatch = out.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return null;
+    const obj = JSON.parse(jsonMatch[0]);
+    let baseUrl = (obj.base_url || "").trim();
+    const pPath = (obj.products_path || "").trim();
+    if (!baseUrl.startsWith("http")) return null;
+    if (pPath && pPath.startsWith("/") && isDocsOrSocialUrl(baseUrl)) {
+      baseUrl = `${new URL(baseUrl).origin}${pPath}`;
+    }
+    return {
+      name: forwardName || (obj.name || "").trim() || hostDisplayName(baseUrl),
+      baseUrl,
+      apiKey: (obj.api_key || "").trim(),
+      authHeader: (obj.auth_hint || "AUTO").trim()
+    };
+  } catch {
+    return null;
+  }
+}
+async function parseSupplierInputSmart(env, msg) {
+  const fullText = extractAllTextWithLinks(msg);
+  const forwardName = extractForwardName(msg);
+  const direct = parseSupplierInput(fullText, forwardName);
+  if (direct && direct.baseUrl) return direct;
+  return await aiParseSupplierMessage(env, fullText, forwardName);
+}
+async function discoverFromSwagger(origin, docsUrl) {
+  const specCandidates = [];
+  if (docsUrl) {
+    const trimmed = docsUrl.replace(/\/+$/, "");
+    specCandidates.push(
+      `${trimmed}/swagger-ui-init.js`,
+      `${trimmed}-json`,
+      `${trimmed}.json`
+    );
+  }
+  specCandidates.push(
+    `${origin}/api/swagger/swagger-ui-init.js`,
+    `${origin}/swagger.json`,
+    `${origin}/openapi.json`,
+    `${origin}/api/openapi.json`,
+    `${origin}/api/swagger.json`,
+    `${origin}/v3/api-docs`
+  );
+  for (const specUrl of [...new Set(specCandidates)].slice(0, 5)) {
+    try {
+      const res = await fetch(specUrl, {
+        headers: { Accept: "application/json, text/javascript, */*", "User-Agent": "TM-Tech-Bot/2.0" }
+      });
+      if (!res.ok) continue;
+      const body = await res.text();
+      if (!body || body.length < 30) continue;
+      const pathMatches = [
+        ...body.matchAll(/"(\/[A-Za-z0-9_\-./]*(?:product|item|service|catalog|good|stock)[A-Za-z0-9_\-./]*)"\s*:\s*\{/gi)
+      ].map((m) => m[1]);
+      const chosen = pathMatches.find((p) => !p.includes("{")) || pathMatches[0];
+      if (!chosen) continue;
+      let authHeader;
+      const idx = body.indexOf(`"${chosen}"`);
+      const snippet = idx >= 0 ? body.slice(idx, idx + 900) : "";
+      const qParam = snippet.match(/"in"\s*:\s*"query"[\s\S]{0,120}"name"\s*:\s*"([^"]+)"/i);
+      const hParam = snippet.match(/"in"\s*:\s*"header"[\s\S]{0,120}"name"\s*:\s*"([^"]+)"/i);
+      if (qParam) authHeader = `QUERY:${qParam[1]}`;
+      else if (hParam) authHeader = hParam[1];
+      return { url: `${origin}${chosen}`, authHeader };
+    } catch {
+    }
+  }
+  return null;
+}
+function flattenItem(item) {
+  const flat = { ...item };
+  for (const [k, v] of Object.entries(item)) {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      for (const [sk, sv] of Object.entries(v)) {
+        if (sv === null || typeof sv !== "object") {
+          flat[`${k}_${sk}`] = sv;
+        }
+      }
+    }
+  }
+  return flat;
+}
+function pickStr(obj, keys) {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+    if (typeof v === "number") return String(v);
+  }
+  return "";
+}
+function pickNum(obj, keys, fallback) {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string") {
+      const n = Number(v.replace(/[^0-9.-]/g, ""));
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return fallback;
+}
+function extractItems(payload) {
+  if (Array.isArray(payload)) {
+    return payload.filter((x) => Boolean(x && typeof x === "object"));
+  }
+  if (payload && typeof payload === "object") {
+    const obj = payload;
+    if (Array.isArray(obj.categories)) {
+      const merged = [];
+      for (const cat of obj.categories) {
+        if (cat && typeof cat === "object") {
+          const cObj = cat;
+          const catName = pickStr(cObj, ["name", "title", "category"]);
+          const nested = extractItems(cObj.products || cObj.items || cObj.services || cObj.list);
+          for (const item of nested) {
+            merged.push({ ...item, _parent_category: catName });
+          }
+        }
+      }
+      if (merged.length) return merged;
+    }
+    for (const k of ["products", "data", "items", "services", "results", "result", "list", "catalog", "goods"]) {
+      const v = obj[k];
+      if (Array.isArray(v)) {
+        return v.filter((x) => Boolean(x && typeof x === "object"));
+      }
+      if (v && typeof v === "object") {
+        const nested = extractItems(v);
+        if (nested.length) return nested;
+      }
+    }
+  }
+  return [];
+}
+function detectRootCurrency(payload) {
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const o = payload;
+    return pickStr(o, ["walletCurrency", "currency", "currency_code"]).toUpperCase();
+  }
+  return "";
+}
+function convertToUsdOrMmk(rawPrice, currency, fxRate, profitMmk) {
+  const cur = currency.toUpperCase();
+  if (cur === "MMK" || cur === "KYAT" || cur === "KS") {
+    const costMmk2 = Math.round(rawPrice);
+    const sellPrice = Math.max(1e3, Math.ceil((costMmk2 + profitMmk) / 1e3) * 1e3);
+    return { costMmk: costMmk2, sellPrice, usdRef: null };
+  }
+  let usd = null;
+  if (cur === "USD" || cur === "USDT" || cur === "$") {
+    usd = rawPrice;
+  } else if (cur === "VND") {
+    usd = Number((rawPrice / 25500).toFixed(4));
+  } else if (cur === "RUB") {
+    usd = Number((rawPrice / 95).toFixed(4));
+  } else if (cur === "THB") {
+    usd = Number((rawPrice / 34).toFixed(4));
+  } else if (rawPrice > 0 && rawPrice < 500) {
+    usd = rawPrice;
+  }
+  if (usd !== null) {
+    return {
+      costMmk: Math.round(usd * fxRate),
+      sellPrice: calcMmkPrice(usd, fxRate, profitMmk),
+      usdRef: usd
+    };
+  }
+  const costMmk = Math.round(rawPrice);
+  return {
+    costMmk,
+    sellPrice: Math.max(1e3, Math.ceil((costMmk + profitMmk) / 1e3) * 1e3),
+    usdRef: null
+  };
+}
+function buildAuthAttempts(baseUrl, apiKey, authHint) {
+  const baseHeaders = {
+    Accept: "application/json",
+    "User-Agent": "TM-Tech-Bot/2.0"
+  };
+  if (!apiKey) {
+    return [{ url: baseUrl, headers: baseHeaders, authTag: "NONE" }];
+  }
+  const sep = baseUrl.includes("?") ? "&" : "?";
+  const all = [];
+  const pushUnique = (att) => {
+    if (!all.some((x) => x.authTag === att.authTag)) all.push(att);
+  };
+  if (authHint.startsWith("QUERY:")) {
+    const qk = authHint.slice(6) || "key";
+    pushUnique({
+      url: `${baseUrl}${sep}${qk}=${encodeURIComponent(apiKey)}`,
+      headers: baseHeaders,
+      authTag: `QUERY:${qk}`
+    });
+  } else if (authHint === "Bearer") {
+    pushUnique({
+      url: baseUrl,
+      headers: { ...baseHeaders, Authorization: `Bearer ${apiKey}` },
+      authTag: "Bearer"
+    });
+  } else if (authHint === "POST_SMM") {
+    pushUnique({
+      url: baseUrl,
+      method: "POST",
+      headers: { ...baseHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+      body: `key=${encodeURIComponent(apiKey)}&action=services`,
+      authTag: "POST_SMM"
+    });
+  } else if (authHint && authHint !== "AUTO" && authHint !== "NONE") {
+    pushUnique({
+      url: baseUrl,
+      headers: { ...baseHeaders, [authHint]: apiKey },
+      authTag: authHint
+    });
+  }
+  pushUnique({ url: baseUrl, headers: { ...baseHeaders, "X-API-Key": apiKey }, authTag: "X-API-Key" });
+  pushUnique({
+    url: baseUrl,
+    headers: { ...baseHeaders, Authorization: `Bearer ${apiKey}` },
+    authTag: "Bearer"
+  });
+  pushUnique({
+    url: `${baseUrl}${sep}key=${encodeURIComponent(apiKey)}`,
+    headers: baseHeaders,
+    authTag: "QUERY:key"
+  });
+  pushUnique({
+    url: `${baseUrl}${sep}api_key=${encodeURIComponent(apiKey)}`,
+    headers: baseHeaders,
+    authTag: "QUERY:api_key"
+  });
+  pushUnique({
+    url: `${baseUrl}${sep}token=${encodeURIComponent(apiKey)}`,
+    headers: baseHeaders,
+    authTag: "QUERY:token"
+  });
+  pushUnique({
+    url: baseUrl,
+    method: "POST",
+    headers: { ...baseHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+    body: `key=${encodeURIComponent(apiKey)}&action=services`,
+    authTag: "POST_SMM"
+  });
+  return all;
+}
+async function tryFetchJsonFromUrl(baseUrl, apiKey, authHint) {
+  const attempts = buildAuthAttempts(baseUrl, apiKey, authHint);
+  let lastErr = "fetch_failed";
+  for (const att of attempts) {
+    try {
+      const res = await fetch(att.url, {
+        method: att.method || "GET",
+        headers: att.headers,
+        body: att.body
+      });
+      const ct = (res.headers.get("content-type") || "").toLowerCase();
+      const rawBody = await res.text();
+      const trimmed = rawBody.trim();
+      if (!res.ok) {
+        lastErr = `HTTP ${res.status}`;
+        continue;
+      }
+      if (ct.includes("text/html") || trimmed.startsWith("<")) {
+        lastErr = "HTML page (not JSON API)";
+        break;
+      }
+      const parsed = JSON.parse(trimmed);
+      const items = extractItems(parsed);
+      if (items.length > 0) {
+        return { ok: true, data: parsed, resolvedAuth: att.authTag };
+      }
+      lastErr = parsed && typeof parsed === "object" && (parsed.message || parsed.error) || "JSON \u1011\u1032 Product \u1019\u1010\u103D\u1031\u1037\u1015\u102B";
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : "network_error";
+    }
+  }
+  return { ok: false, error: String(lastErr) };
+}
+async function fetchSupplierJson(source, docsUrl) {
+  const urlsToTry = [];
+  const addUrl = (u) => {
+    if (u && !urlsToTry.includes(u)) urlsToTry.push(u);
+  };
+  let origin = "";
+  try {
+    origin = new URL(source.base_url).origin;
+  } catch {
+  }
+  if (!isDocsOrSocialUrl(source.base_url)) {
+    addUrl(source.base_url);
+  }
+  if (source.base_url.includes("api.prodseller.com")) {
+    addUrl("https://prodseller.com/v1/products");
+  } else if (source.base_url.includes("prodseller.com")) {
+    addUrl("https://api.prodseller.com/v1/products");
+  } else if (source.base_url.includes("canboso.com") || /^tgb_/i.test(source.api_key)) {
+    addUrl(`${origin || "https://canboso.com"}/api/v2/telegram-buyer/products`);
+  }
+  let authHint = source.auth_header || "AUTO";
+  let lastErr = "fetch_failed";
+  for (const u of urlsToTry) {
+    const r = await tryFetchJsonFromUrl(u, source.api_key, authHint);
+    if (r.ok) return { ok: true, data: r.data, resolvedUrl: u, resolvedAuth: r.resolvedAuth };
+    lastErr = r.error || lastErr;
+  }
+  if (origin) {
+    const discovered = await discoverFromSwagger(origin, docsUrl || (isDocsOrSocialUrl(source.base_url) ? source.base_url : void 0));
+    if (discovered) {
+      const r = await tryFetchJsonFromUrl(
+        discovered.url,
+        source.api_key,
+        discovered.authHeader || authHint
+      );
+      if (r.ok) {
+        return {
+          ok: true,
+          data: r.data,
+          resolvedUrl: discovered.url,
+          resolvedAuth: r.resolvedAuth
+        };
+      }
+      lastErr = r.error || lastErr;
+    }
+    const commonPaths = [
+      "/v1/products",
+      "/api/v1/products",
+      "/api/v2/products",
+      "/api/products",
+      "/products",
+      "/api/v2/telegram-buyer/products",
+      "/api/v2"
+    ];
+    for (const p of commonPaths) {
+      const cand = `${origin}${p}`;
+      if (urlsToTry.includes(cand)) continue;
+      const r = await tryFetchJsonFromUrl(cand, source.api_key, authHint);
+      if (r.ok) return { ok: true, data: r.data, resolvedUrl: cand, resolvedAuth: r.resolvedAuth };
+      lastErr = r.error || lastErr;
+    }
+  }
+  return { ok: false, error: `${lastErr} (${source.base_url})` };
+}
+async function syncSupplierSource(env, source, docsUrl) {
+  const fetched = await fetchSupplierJson(source, docsUrl);
+  if (!fetched.ok) {
+    return { ok: false, total: 0, created: 0, updated: 0, skipped: 0, error: fetched.error };
+  }
+  const rootCurrency = detectRootCurrency(fetched.data);
+  const items = extractItems(fetched.data).map(flattenItem);
+  if (!items.length) {
+    return { ok: false, total: 0, created: 0, updated: 0, skipped: 0, error: "API JSON \u1011\u1032 Product \u1005\u102C\u101B\u1004\u103A\u1038 \u1019\u1010\u103D\u1031\u1037\u1015\u102B" };
+  }
+  const existing = await env.DB.prepare("SELECT * FROM bot_products WHERE source_id = ?").bind(source.id).all();
+  const existingMap = /* @__PURE__ */ new Map();
+  for (const row of existing.results) {
+    if (row.external_id) existingMap.set(row.external_id, row);
+  }
+  const now = nowSec();
+  let created = 0;
+  let updated = 0;
+  let skipped = 0;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const extId = pickStr(it, ["productId", "id", "product_id", "service", "sku", "code", "slug"]) || `item_${i + 1}`;
+    const name = pickStr(it, ["name", "title", "productName", "product_name", "service_name", "label"]);
+    if (!name) continue;
+    const rawPrice = pickNum(
+      it,
+      ["price_amount", "price", "unitPrice", "price_usd", "priceUsd", "rate", "amount", "cost", "unit_price"],
+      0
+    );
+    const itemCurrency = pickStr(it, ["price_currency", "currency", "currency_code"]) || rootCurrency;
+    const { costMmk, sellPrice, usdRef } = convertToUsdOrMmk(
+      rawPrice,
+      itemCurrency,
+      source.fx_rate,
+      source.profit_mmk
+    );
+    const stock = Math.max(
+      0,
+      Math.floor(
+        pickNum(
+          it,
+          ["availability_available", "availableStock", "stockCount", "stock", "qty", "quantity", "available", "in_stock", "inStock"],
+          99
+        )
+      )
+    );
+    const rawCat = pickStr(it, ["_parent_category", "category_name", "category", "productType", "group", "brand", "type"]);
+    const category = detectBrandCategory(name, rawCat);
+    const warranty = pickStr(it, ["warranty", "warranty_hold", "warrantyHold", "guarantee", "duration", "validity"]) || "24H Warranty";
+    const description = pickStr(it, ["description", "desc", "details", "short_description", "info"]);
+    const usageGuide = pickStr(it, ["usage_guide", "instructions", "guide", "how_to_use", "note", "tutorial"]);
+    const prev = existingMap.get(extId);
+    if (!prev) {
+      await env.DB.prepare(
+        `INSERT INTO bot_products
+          (source_id, external_id, category, name, price, cost_mmk, source_price_usd, stock, warranty, description, usage_guide, delivery_type, active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dropship', 1, ?, ?)`
+      ).bind(
+        source.id,
+        extId,
+        category,
+        name,
+        sellPrice,
+        costMmk,
+        usdRef,
+        stock,
+        warranty,
+        description,
+        usageGuide,
+        now,
+        now
+      ).run();
+      created++;
+    } else {
+      const changed = prev.name !== name || prev.category !== category || prev.price !== sellPrice || prev.cost_mmk !== costMmk || prev.stock !== stock || prev.warranty !== warranty || prev.description !== description || prev.usage_guide !== usageGuide;
+      if (!changed) {
+        skipped++;
+        continue;
+      }
+      await env.DB.prepare(
+        `UPDATE bot_products
+         SET category = ?, name = ?, price = ?, cost_mmk = ?, source_price_usd = ?, stock = ?, warranty = ?, description = ?, usage_guide = ?, updated_at = ?
+         WHERE id = ?`
+      ).bind(
+        category,
+        name,
+        sellPrice,
+        costMmk,
+        usdRef,
+        stock,
+        warranty,
+        description,
+        usageGuide,
+        now,
+        prev.id
+      ).run();
+      updated++;
+    }
+  }
+  await env.DB.prepare(
+    "UPDATE bot_sources SET last_synced_at = ?, base_url = ?, auth_header = ? WHERE id = ?"
+  ).bind(now, fetched.resolvedUrl || source.base_url, fetched.resolvedAuth || source.auth_header, source.id).run();
+  return { ok: true, total: items.length, created, updated, skipped };
+}
+async function repriceAllByFx(env, fxRate, profitMmk) {
+  const rows = await env.DB.prepare(
+    "SELECT id, source_price_usd FROM bot_products WHERE source_price_usd IS NOT NULL AND source_price_usd > 0"
+  ).all();
+  const now = nowSec();
+  let count = 0;
+  for (const r of rows.results) {
+    const costMmk = Math.round(r.source_price_usd * fxRate);
+    const price = calcMmkPrice(r.source_price_usd, fxRate, profitMmk);
+    await env.DB.prepare(
+      "UPDATE bot_products SET price = ?, cost_mmk = ?, updated_at = ? WHERE id = ?"
+    ).bind(price, costMmk, now, r.id).run();
+    count++;
+  }
+  await env.DB.prepare("UPDATE bot_sources SET fx_rate = ?, profit_mmk = ?").bind(fxRate, profitMmk).run();
+  return count;
+}
+
+// src/admin.ts
+async function showAdminHome(env, chatId, editMsgId) {
+  const [pendingOrders, pendingTopups] = await Promise.all([
+    env.DB.prepare("SELECT COUNT(*) AS cnt FROM bot_orders WHERE status = 'pending_review'").first(),
+    env.DB.prepare("SELECT COUNT(*) AS cnt FROM bot_topups WHERE status = 'pending_review'").first(),
+    setUserState(env, chatId, null)
+  ]);
+  const po = pendingOrders?.cnt ?? 0;
+  const pt = pendingTopups?.cnt ?? 0;
+  const text = `<b>Admin Panel</b>
+Pending Orders: <b>${po}</b>
+Pending Top-Ups: <b>${pt}</b>`;
+  const kb = {
+    inline_keyboard: [
+      [
+        { text: `Orders (${po})`, callback_data: "adm:orders", style: po > 0 ? "success" : "primary" },
+        { text: "Stats", callback_data: "adm:stats", style: "primary" }
+      ],
+      [
+        { text: "Products", callback_data: "adm:prods:0", style: "primary" },
+        { text: "Add Product", callback_data: "adm:prod:add", style: "success" }
+      ],
+      [
+        { text: "Supplier API", callback_data: "adm:sources", style: "success" },
+        { text: "FX Rate", callback_data: "adm:fx", style: "primary" }
+      ],
+      [
+        { text: "Payments", callback_data: "adm:pay", style: "primary" },
+        { text: "Coupons", callback_data: "adm:coupons", style: "primary" }
+      ],
+      [
+        { text: "Broadcast", callback_data: "adm:broadcast", style: "primary" },
+        { text: "Settings", callback_data: "adm:settings", style: "primary" }
+      ],
+      [{ text: "Shop Menu", callback_data: "home:menu", style: "primary" }]
+    ]
+  };
+  if (editMsgId) await editMessageText(env, chatId, editMsgId, text, kb);
+  else await sendMessage(env, chatId, text, kb);
+}
+async function deliverOrderToCustomer(env, order, keyText, adminChatId) {
+  const now = nowSec();
+  const [prod] = await Promise.all([
+    env.DB.prepare("SELECT * FROM bot_products WHERE id = ?").bind(order.product_id).first(),
+    env.DB.prepare(
+      "UPDATE bot_orders SET status = 'delivered', delivered_key = ?, updated_at = ? WHERE id = ?"
+    ).bind(keyText, now, order.id).run()
+  ]);
+  if (prod && prod.delivery_type !== "stock") {
+    await env.DB.prepare(
+      "UPDATE bot_products SET stock = MAX(0, stock - ?), updated_at = ? WHERE id = ?"
+    ).bind(order.quantity, now, prod.id).run();
+  }
+  let customerMsg = `<b>Order Delivered</b>
+Order: <code>${escHtml(order.order_no)}</code>
+Product: ${escHtml(order.product_name)} x${order.quantity}
+
+<b>Account / Key:</b>
+<code>${escHtml(keyText)}</code>`;
+  if (prod?.warranty) customerMsg += `
+
+Warranty: ${escHtml(prod.warranty)}`;
+  if (prod?.description) customerMsg += `
+
+${escHtml(prod.description)}`;
+  if (prod?.usage_guide) customerMsg += `
+
+<b>\u1021\u101E\u102F\u1036\u1038\u1015\u103C\u102F\u1014\u100A\u103A\u1038:</b>
+${escHtml(prod.usage_guide)}`;
+  await Promise.all([
+    sendMessage(env, order.telegram_id, customerMsg, {
+      inline_keyboard: [
+        [{ text: "My Orders", callback_data: "orders:list:0" }],
+        [{ text: "Shop", callback_data: "shop:cats" }]
+      ]
+    }),
+    sendMessage(env, adminChatId, `Delivered: <code>${escHtml(order.order_no)}</code>`)
+  ]);
+}
+async function handleAdminReplyMessage(env, msg, adminId) {
+  const replyId = msg.reply_to_message?.message_id;
+  if (!replyId) return false;
+  const text = (msg.text || msg.caption || "").trim();
+  const photoId = msg.photo?.length ? msg.photo[msg.photo.length - 1].file_id : void 0;
+  const order = await env.DB.prepare(
+    "SELECT * FROM bot_orders WHERE admin_msg_id = ? AND status IN ('pending_review', 'approved') LIMIT 1"
+  ).bind(replyId).first();
+  if (order && text) {
+    await deliverOrderToCustomer(env, order, text, adminId);
+    return true;
+  }
+  const sup = await env.DB.prepare(
+    "SELECT telegram_id FROM bot_support_messages WHERE admin_msg_id = ? LIMIT 1"
+  ).bind(replyId).first();
+  if (sup) {
+    const body = `<b>Admin:</b>
+${escHtml(text)}`;
+    if (photoId) await sendPhoto(env, sup.telegram_id, photoId, body);
+    else await sendMessage(env, sup.telegram_id, body);
+    await sendMessage(env, adminId, `Sent to <code>${sup.telegram_id}</code>`);
+    return true;
+  }
+  return false;
+}
+async function handleAdminCallback(env, cb, admin, settings) {
+  const data = cb.data || "";
+  if (!data.startsWith("adm:")) return false;
+  const msgId = cb.message?.message_id;
+  if (data === "adm:home") {
+    invalidateProductsCache();
+    await showAdminHome(env, admin.telegram_id, msgId);
+    return true;
+  }
+  if (data === "adm:orders") {
+    const rows = await env.DB.prepare(
+      "SELECT * FROM bot_orders WHERE status = 'pending_review' ORDER BY created_at ASC LIMIT 10"
+    ).all();
+    if (!rows.results.length) {
+      await editMessageText(env, admin.telegram_id, msgId, "Pending Order \u1019\u101B\u103E\u102D\u1015\u102B\u104B", {
+        inline_keyboard: [[{ text: "Back", callback_data: "adm:home", style: "primary" }]]
+      });
+      return true;
+    }
+    const buttons = rows.results.map((o) => [
+      {
+        text: `${o.order_no} \xB7 ${o.product_name.slice(0, 20)} (${Math.round(o.total_amount / 1e3)}k)`,
+        callback_data: `adm:ord:ok:${o.id}`
+      },
+      { text: "Reject", callback_data: `adm:ord:no:${o.id}`, style: "danger" }
+    ]);
+    buttons.push([{ text: "Back", callback_data: "adm:home", style: "primary" }]);
+    await editMessageText(
+      env,
+      admin.telegram_id,
+      msgId,
+      `<b>Pending Orders (${rows.results.length})</b>`,
+      { inline_keyboard: buttons }
+    );
+    return true;
+  }
+  if (data.startsWith("adm:ord:ok:")) {
+    const oid = Number(data.split(":")[3]);
+    const order = await env.DB.prepare("SELECT * FROM bot_orders WHERE id = ?").bind(oid).first();
+    if (!order) return true;
+    if (order.status === "delivered") {
+      await sendMessage(env, admin.telegram_id, `${order.order_no} Deliver \u1015\u103C\u102E\u1038\u101E\u102C\u1038\u1015\u102B\u104B`);
+      return true;
+    }
+    const keys = await popStockKeys(env, order.product_id, order.quantity, order.id);
+    if (keys && keys.length >= order.quantity) {
+      await deliverOrderToCustomer(env, order, keys.join("\n"), admin.telegram_id);
+      return true;
+    }
+    await Promise.all([
+      env.DB.prepare("UPDATE bot_orders SET status = 'approved', updated_at = ? WHERE id = ?").bind(nowSec(), order.id).run(),
+      setUserState(env, admin.telegram_id, { action: "admin_deliver_key", orderId: order.id })
+    ]);
+    await sendMessage(
+      env,
+      admin.telegram_id,
+      `<b>${escHtml(order.order_no)}</b> \xB7 ${escHtml(order.product_name)} x${order.quantity}
+
+Account / Key \u1000\u102D\u102F Paste \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:`,
+      { inline_keyboard: [[{ text: "Cancel", callback_data: "adm:home", style: "danger" }]] }
+    );
+    return true;
+  }
+  if (data.startsWith("adm:ord:no:")) {
+    const oid = Number(data.split(":")[3]);
+    await setUserState(env, admin.telegram_id, { action: "admin_reject_order", orderId: oid });
+    await sendMessage(env, admin.telegram_id, "Reject Reason \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B:", {
+      inline_keyboard: [[{ text: "Cancel", callback_data: "adm:home", style: "danger" }]]
+    });
+    return true;
+  }
+  if (data.startsWith("adm:top:ok:")) {
+    const tid = Number(data.split(":")[3]);
+    const top = await env.DB.prepare(
+      "SELECT * FROM bot_topups WHERE id = ? AND status = 'pending_review'"
+    ).bind(tid).first();
+    if (!top) {
+      await sendMessage(env, admin.telegram_id, "\u1005\u1005\u103A\u1006\u1031\u1038\u1015\u103C\u102E\u1038\u101E\u102C\u1038 Top-Up \u1016\u103C\u1005\u103A\u1014\u1031\u1015\u102B\u101E\u100A\u103A\u104B");
+      return true;
+    }
+    await Promise.all([
+      env.DB.prepare("UPDATE bot_topups SET status = 'approved', updated_at = ? WHERE id = ?").bind(nowSec(), top.id).run(),
+      addBalance(env, top.telegram_id, top.amount)
+    ]);
+    await Promise.all([
+      sendMessage(
+        env,
+        top.telegram_id,
+        `<b>Top-Up Approved</b>
+ID: <code>${top.topup_no}</code>
+Added: <b>+${fmtMmk(top.amount)}</b>`,
+        { inline_keyboard: [[{ text: "Shop", callback_data: "shop:cats" }]] }
+      ),
+      sendMessage(env, admin.telegram_id, `Approved: ${top.topup_no} (+${fmtMmk(top.amount)})`)
+    ]);
+    return true;
+  }
+  if (data.startsWith("adm:top:no:")) {
+    const tid = Number(data.split(":")[3]);
+    await setUserState(env, admin.telegram_id, { action: "admin_reject_topup", topupId: tid });
+    await sendMessage(env, admin.telegram_id, "Top-Up Reject Reason \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B:");
+    return true;
+  }
+  if (data === "adm:stats") {
+    const now = nowSec();
+    const [today, month, users, prods] = await Promise.all([
+      env.DB.prepare(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount),0) AS rev, COALESCE(SUM(total_amount - cost_total),0) AS prof FROM bot_orders WHERE status = 'delivered' AND created_at >= ?"
+      ).bind(now - 86400).first(),
+      env.DB.prepare(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount),0) AS rev, COALESCE(SUM(total_amount - cost_total),0) AS prof FROM bot_orders WHERE status = 'delivered' AND created_at >= ?"
+      ).bind(now - 30 * 86400).first(),
+      env.DB.prepare("SELECT COUNT(*) AS cnt FROM bot_users").first(),
+      env.DB.prepare("SELECT COUNT(*) AS cnt FROM bot_products WHERE active = 1").first()
+    ]);
+    const text = `<b>Store Stats</b>
+Users: <b>${users?.cnt ?? 0}</b> \xB7 Products: <b>${prods?.cnt ?? 0}</b>
+
+<b>24H:</b> ${today?.cnt ?? 0} orders \xB7 ${fmtMmk(today?.rev ?? 0)}
+Profit: <b>${fmtMmk(today?.prof ?? 0)}</b>
+
+<b>30D:</b> ${month?.cnt ?? 0} orders \xB7 ${fmtMmk(month?.rev ?? 0)}
+Profit: <b>${fmtMmk(month?.prof ?? 0)}</b>`;
+    await editMessageText(env, admin.telegram_id, msgId, text, {
+      inline_keyboard: [[{ text: "Back", callback_data: "adm:home", style: "primary" }]]
+    });
+    return true;
+  }
+  if (data.startsWith("adm:prods:")) {
+    const page = Number(data.split(":")[2] || 0);
+    const perPage = 8;
+    const rows = await env.DB.prepare("SELECT * FROM bot_products ORDER BY id DESC LIMIT ? OFFSET ?").bind(perPage + 1, page * perPage).all();
+    const hasNext = rows.results.length > perPage;
+    const items = rows.results.slice(0, perPage);
+    const buttons = items.map((p) => [
+      {
+        text: `${p.active ? "" : "[Off] "}[${p.category}] ${p.name.slice(0, 20)} \xB7 ${Math.round(p.price / 1e3)}k`,
+        callback_data: `adm:prod:view:${p.id}`
+      }
+    ]);
+    const nav = [];
+    if (page > 0) nav.push({ text: "Prev", callback_data: `adm:prods:${page - 1}` });
+    if (hasNext) nav.push({ text: "Next", callback_data: `adm:prods:${page + 1}` });
+    if (nav.length) buttons.push(nav);
+    buttons.push([
+      { text: "Add Product", callback_data: "adm:prod:add", style: "success" },
+      { text: "Back", callback_data: "adm:home", style: "primary" }
+    ]);
+    await editMessageText(
+      env,
+      admin.telegram_id,
+      msgId,
+      `<b>Products (Page ${page + 1})</b>`,
+      { inline_keyboard: buttons }
+    );
+    return true;
+  }
+  if (data.startsWith("adm:prod:view:")) {
+    const pid = Number(data.split(":")[3]);
+    const [p, unusedKeys] = await Promise.all([
+      env.DB.prepare("SELECT * FROM bot_products WHERE id = ?").bind(pid).first(),
+      env.DB.prepare("SELECT COUNT(*) AS cnt FROM bot_stock_keys WHERE product_id = ? AND used = 0").bind(pid).first()
+    ]);
+    if (!p) return true;
+    const text = `<b>#${p.id} ${escHtml(p.name)}</b>
+Brand: ${escHtml(p.category)} \xB7 ${p.active ? "Active" : "Hidden"}
+Sell: <b>${fmtMmk(p.price)}</b> \xB7 Cost: ${fmtMmk(p.cost_mmk)}
+Stock: <b>${p.stock}</b> (Keys: ${unusedKeys?.cnt ?? 0})
+Warranty: ${escHtml(p.warranty)}`;
+    await editMessageText(env, admin.telegram_id, msgId, text, {
+      inline_keyboard: [
+        [{ text: "Add Stock Keys", callback_data: `adm:prod:keys:${p.id}`, style: "success" }],
+        [
+          { text: p.active ? "Hide" : "Enable", callback_data: `adm:prod:tog:${p.id}` },
+          { text: "Delete", callback_data: `adm:prod:del:${p.id}`, style: "danger" }
+        ],
+        [{ text: "Back", callback_data: "adm:prods:0", style: "primary" }]
+      ]
+    });
+    return true;
+  }
+  if (data.startsWith("adm:prod:tog:")) {
+    const pid = Number(data.split(":")[3]);
+    await env.DB.prepare(
+      "UPDATE bot_products SET active = CASE WHEN active = 1 THEN 0 ELSE 1 END, updated_at = ? WHERE id = ?"
+    ).bind(nowSec(), pid).run();
+    invalidateProductsCache();
+    await showAdminHome(env, admin.telegram_id, msgId);
+    return true;
+  }
+  if (data.startsWith("adm:prod:del:")) {
+    const pid = Number(data.split(":")[3]);
+    await env.DB.prepare("DELETE FROM bot_products WHERE id = ?").bind(pid).run();
+    invalidateProductsCache();
+    await showAdminHome(env, admin.telegram_id, msgId);
+    return true;
+  }
+  if (data.startsWith("adm:prod:keys:")) {
+    const pid = Number(data.split(":")[3]);
+    await setUserState(env, admin.telegram_id, { action: "admin_add_keys", productId: pid });
+    await sendMessage(env, admin.telegram_id, "Key \u1010\u103D\u1031\u1000\u102D\u102F \u1041 \u1000\u103C\u1031\u102C\u1004\u103A\u1038 \u1041 \u1001\u102F Paste \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:", {
+      inline_keyboard: [[{ text: "Cancel", callback_data: "adm:home", style: "danger" }]]
+    });
+    return true;
+  }
+  if (data === "adm:prod:add") {
+    await setUserState(env, admin.telegram_id, { action: "admin_add_product", step: 1, draft: {} });
+    await sendMessage(
+      env,
+      admin.telegram_id,
+      "<b>Add Product (1/6)</b>\nBrand / Category \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B (\u1025\u1015\u1019\u102C: <code>ChatGPT</code>):",
+      { inline_keyboard: [[{ text: "Cancel", callback_data: "adm:home", style: "danger" }]] }
+    );
+    return true;
+  }
+  if (data === "adm:sources") {
+    const rows = await env.DB.prepare("SELECT * FROM bot_sources ORDER BY id DESC").all();
+    const buttons = rows.results.map((s) => [
+      { text: `Sync: ${s.name}`, callback_data: `adm:src:sync:${s.id}` },
+      { text: "Delete", callback_data: `adm:src:del:${s.id}`, style: "danger" }
+    ]);
+    buttons.push([{ text: "+ Connect Supplier API", callback_data: "adm:src:add", style: "success" }]);
+    buttons.push([{ text: "Back", callback_data: "adm:home", style: "primary" }]);
+    await editMessageText(
+      env,
+      admin.telegram_id,
+      msgId,
+      `<b>Supplier APIs (${rows.results.length})</b>
+
+ProdSeller (<code>psk_...</code>), Canboso (<code>tgb_...</code>), \u101E\u102D\u102F\u1037\u1019\u101F\u102F\u1010\u103A Custom API URL \u1001\u103B\u102D\u1010\u103A\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u101E\u100A\u103A\u104B`,
+      { inline_keyboard: buttons }
+    );
+    return true;
+  }
+  if (data === "adm:src:add") {
+    await setUserState(env, admin.telegram_id, { action: "admin_add_source" });
+    await sendMessage(
+      env,
+      admin.telegram_id,
+      `<b>Connect Any Supplier API</b>
+
+\u1018\u101A\u103A Supplier Bot \u1000 API \u1005\u102C\u1019\u1006\u102D\u102F \u1012\u102E\u1000\u102D\u102F <b>Forward</b> \u101C\u102F\u1015\u103A\u1015\u102D\u102F\u1037\u101C\u102D\u102F\u1000\u103A\u101B\u102F\u1036\u1015\u102B\u1015\u1032\u104B
+<i>(ProdSeller, Canboso, Swagger/Docs link \u1015\u102B\u1010\u1032\u1037 API, Custom REST/SMM API \u1021\u1000\u102F\u1014\u103A \u1021\u1031\u102C\u103A\u1010\u102D\u102F\u1016\u1019\u103A\u1038\u1015\u103C\u102E\u1038 Sync \u1015\u1031\u1038\u1015\u102B\u1010\u101A\u103A)</i>`,
+      { inline_keyboard: [[{ text: "Cancel", callback_data: "adm:sources", style: "danger" }]] }
+    );
+    return true;
+  }
+  if (data.startsWith("adm:src:sync:")) {
+    const sid = Number(data.split(":")[3]);
+    const src = await env.DB.prepare("SELECT * FROM bot_sources WHERE id = ?").bind(sid).first();
+    if (!src) return true;
+    await sendMessage(env, admin.telegram_id, `Syncing <b>${escHtml(src.name)}</b>...`);
+    const res = await syncSupplierSource(env, src);
+    invalidateProductsCache();
+    const summary = res.ok ? `<b>Synced: ${escHtml(src.name)}</b>
+Total: ${res.total} \xB7 New: ${res.created} \xB7 Updated: ${res.updated} \xB7 Skipped: ${res.skipped}` : `<b>Sync Failed (${escHtml(src.name)})</b>
+<code>${escHtml(res.error)}</code>`;
+    await sendMessage(env, admin.telegram_id, summary, {
+      inline_keyboard: [[{ text: "Back", callback_data: "adm:sources", style: "primary" }]]
+    });
+    return true;
+  }
+  if (data.startsWith("adm:src:del:")) {
+    const sid = Number(data.split(":")[3]);
+    await env.DB.prepare("DELETE FROM bot_sources WHERE id = ?").bind(sid).run();
+    invalidateProductsCache();
+    await showAdminHome(env, admin.telegram_id, msgId);
+    return true;
+  }
+  if (data === "adm:fx") {
+    await setUserState(env, admin.telegram_id, { action: "admin_set_fx" });
+    await sendMessage(
+      env,
+      admin.telegram_id,
+      `<b>FX Rate & Profit</b>
+Current: FX <b>${escHtml(settings.fx_rate || "4500")}</b> \xB7 Profit <b>${escHtml(settings.profit_mmk || "5000")} MMK</b>
+
+\u1021\u101E\u1005\u103A\u1015\u103C\u1031\u102C\u1004\u103A\u1038\u101B\u1014\u103A \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B (\u1025\u1015\u1019\u102C: <code>4500 5000</code>):`,
+      { inline_keyboard: [[{ text: "Cancel", callback_data: "adm:home", style: "danger" }]] }
+    );
+    return true;
+  }
+  if (data === "adm:pay") {
+    const text = `<b>Payment Settings</b>
+KBZPay: ${escHtml(settings.kpay_name)} \xB7 <code>${escHtml(settings.kpay_phone)}</code>
+KPay QR: ${settings.kpay_qr_file_id ? "Set" : "Not set"}
+
+MMQR: ${escHtml(settings.mmqr_name)}
+MMQR Image: ${settings.mmqr_file_id ? "Set" : "Not set"}`;
+    await editMessageText(env, admin.telegram_id, msgId, text, {
+      inline_keyboard: [
+        [
+          { text: "KPay Name", callback_data: "adm:set:kpay_name" },
+          { text: "KPay Phone", callback_data: "adm:set:kpay_phone" }
+        ],
+        [{ text: "Upload KPay QR", callback_data: "adm:setp:kpay_qr_file_id" }],
+        [
+          { text: "MMQR Name", callback_data: "adm:set:mmqr_name" },
+          { text: "Upload MMQR", callback_data: "adm:setp:mmqr_file_id" }
+        ],
+        [{ text: "Back", callback_data: "adm:home", style: "primary" }]
+      ]
+    });
+    return true;
+  }
+  if (data === "adm:settings") {
+    const aiOn = settings.ai_enabled !== "0";
+    const text = `<b>Bot Settings</b>
+Store: ${escHtml(settings.store_name)}
+Admin: ${escHtml(settings.admin_username || "-")}
+Channel: ${escHtml(settings.force_channel || "OFF")}
+AI Help: ${aiOn ? "ON" : "OFF"}`;
+    await editMessageText(env, admin.telegram_id, msgId, text, {
+      inline_keyboard: [
+        [
+          { text: "Store Name", callback_data: "adm:set:store_name" },
+          { text: "Admin @user", callback_data: "adm:set:admin_username" }
+        ],
+        [
+          { text: "Force Channel", callback_data: "adm:set:force_channel" },
+          { text: aiOn ? "AI: ON" : "AI: OFF", callback_data: "adm:tog:ai" }
+        ],
+        [{ text: "Back", callback_data: "adm:home", style: "primary" }]
+      ]
+    });
+    return true;
+  }
+  if (data === "adm:tog:ai") {
+    const next = settings.ai_enabled === "0" ? "1" : "0";
+    await setSetting(env, "ai_enabled", next);
+    invalidateProductsCache();
+    await showAdminHome(env, admin.telegram_id, msgId);
+    return true;
+  }
+  if (data.startsWith("adm:set:") || data.startsWith("adm:setp:")) {
+    const expectPhoto = data.startsWith("adm:setp:");
+    const key = data.split(":")[2];
+    await setUserState(env, admin.telegram_id, { action: "admin_set_setting", key, expectPhoto });
+    await sendMessage(
+      env,
+      admin.telegram_id,
+      expectPhoto ? `<b>${escHtml(key)}</b> QR \u1015\u102F\u1036 \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:` : `<b>${escHtml(key)}</b> \u1010\u1014\u103A\u1016\u102D\u102F\u1038\u1021\u101E\u1005\u103A \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B (\u1015\u102D\u1010\u103A\u101B\u1014\u103A <code>OFF</code>):`,
+      { inline_keyboard: [[{ text: "Cancel", callback_data: "adm:home", style: "danger" }]] }
+    );
+    return true;
+  }
+  if (data === "adm:coupons") {
+    const rows = await env.DB.prepare("SELECT * FROM bot_coupons ORDER BY created_at DESC LIMIT 10").all();
+    const buttons = rows.results.map((c) => [
+      { text: `${c.code} (-${Math.round(c.discount_mmk / 1e3)}k \xB7 ${c.used_count}/${c.max_uses})`, callback_data: `adm:cpn:del:${c.code}` }
+    ]);
+    buttons.push([{ text: "+ Add Coupon", callback_data: "adm:cpn:add", style: "success" }]);
+    buttons.push([{ text: "Back", callback_data: "adm:home", style: "primary" }]);
+    await editMessageText(env, admin.telegram_id, msgId, "<b>Coupons</b> (Tap to delete)", {
+      inline_keyboard: buttons
+    });
+    return true;
+  }
+  if (data === "adm:cpn:add") {
+    await setUserState(env, admin.telegram_id, { action: "admin_add_coupon" });
+    await sendMessage(env, admin.telegram_id, "Format: <code>CODE DISCOUNT MAX_USES</code>\n\u1025\u1015\u1019\u102C: <code>TM2000 2000 50</code>");
+    return true;
+  }
+  if (data.startsWith("adm:cpn:del:")) {
+    const code = data.split(":")[3];
+    await env.DB.prepare("DELETE FROM bot_coupons WHERE code = ?").bind(code).run();
+    invalidateProductsCache();
+    await showAdminHome(env, admin.telegram_id, msgId);
+    return true;
+  }
+  if (data === "adm:broadcast") {
+    await setUserState(env, admin.telegram_id, { action: "admin_broadcast" });
+    await sendMessage(env, admin.telegram_id, "Customer \u1021\u102C\u1038\u101C\u102F\u1036\u1038\u1006\u102E \u1015\u102D\u102F\u1037\u1019\u101A\u1037\u103A \u1005\u102C \u101E\u102D\u102F\u1037\u1019\u101F\u102F\u1010\u103A \u1015\u102F\u1036 \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B:", {
+      inline_keyboard: [[{ text: "Cancel", callback_data: "adm:home", style: "danger" }]]
+    });
+    return true;
+  }
+  return false;
+}
+async function handleAdminStateMessage(env, msg, admin, state) {
+  const text = (msg.text || msg.caption || "").trim();
+  const photoId = msg.photo?.length ? msg.photo[msg.photo.length - 1].file_id : void 0;
+  if (state.action === "admin_deliver_key") {
+    const order = await env.DB.prepare("SELECT * FROM bot_orders WHERE id = ?").bind(state.orderId).first();
+    await setUserState(env, admin.telegram_id, null);
+    if (!order) return true;
+    await deliverOrderToCustomer(env, order, text, admin.telegram_id);
+    return true;
+  }
+  if (state.action === "admin_reject_order") {
+    const order = await env.DB.prepare("SELECT * FROM bot_orders WHERE id = ?").bind(state.orderId).first();
+    await setUserState(env, admin.telegram_id, null);
+    if (!order || order.status === "rejected" || order.status === "delivered") return true;
+    await env.DB.prepare(
+      "UPDATE bot_orders SET status = 'rejected', reject_reason = ?, updated_at = ? WHERE id = ?"
+    ).bind(text || "Rejected", nowSec(), order.id).run();
+    let refundNote = "";
+    if (order.payment_method === "wallet") {
+      await addBalance(env, order.telegram_id, order.total_amount);
+      refundNote = `
+Wallet Refund: <b>+${fmtMmk(order.total_amount)}</b>`;
+    }
+    await Promise.all([
+      sendMessage(
+        env,
+        order.telegram_id,
+        `<b>Order Rejected (${escHtml(order.order_no)})</b>
+Reason: ${escHtml(text || "Rejected by Admin")}${refundNote}`
+      ),
+      sendMessage(env, admin.telegram_id, `Rejected: ${order.order_no}`)
+    ]);
+    return true;
+  }
+  if (state.action === "admin_reject_topup") {
+    const top = await env.DB.prepare("SELECT * FROM bot_topups WHERE id = ?").bind(state.topupId).first();
+    await setUserState(env, admin.telegram_id, null);
+    if (!top) return true;
+    await env.DB.prepare(
+      "UPDATE bot_topups SET status = 'rejected', reject_reason = ?, updated_at = ? WHERE id = ?"
+    ).bind(text || "Rejected", nowSec(), top.id).run();
+    await Promise.all([
+      sendMessage(
+        env,
+        top.telegram_id,
+        `<b>Top-Up Rejected (${escHtml(top.topup_no)})</b>
+Reason: ${escHtml(text || "Rejected")}`
+      ),
+      sendMessage(env, admin.telegram_id, `Rejected: ${top.topup_no}`)
+    ]);
+    return true;
+  }
+  if (state.action === "admin_add_product") {
+    const d = { ...state.draft };
+    if (state.step === 1) {
+      d.category = text;
+      await setUserState(env, admin.telegram_id, { action: "admin_add_product", step: 2, draft: d });
+      await sendMessage(env, admin.telegram_id, "<b>(2/6)</b> Product Name \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B:");
+      return true;
+    }
+    if (state.step === 2) {
+      d.name = text;
+      await setUserState(env, admin.telegram_id, { action: "admin_add_product", step: 3, draft: d });
+      await sendMessage(env, admin.telegram_id, "<b>(3/6)</b> Sell Cost (MMK) \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B (\u1025\u1015\u1019\u102C: <code>50000 40000</code>):");
+      return true;
+    }
+    if (state.step === 3) {
+      const nums = text.split(/\s+/).map((x) => Number(x.replace(/[^0-9]/g, "")));
+      const price = nums[0] || 0;
+      const cost = nums[1] || 0;
+      if (price < 500) {
+        await sendMessage(env, admin.telegram_id, "\u1025\u1015\u1019\u102C: <code>50000 40000</code>");
+        return true;
+      }
+      d.price = price;
+      d.cost_mmk = cost;
+      await setUserState(env, admin.telegram_id, { action: "admin_add_product", step: 4, draft: d });
+      await sendMessage(env, admin.telegram_id, "<b>(4/6)</b> Warranty \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B (\u1025\u1015\u1019\u102C: <code>24H Warranty</code>):");
+      return true;
+    }
+    if (state.step === 4) {
+      d.warranty = text || "24H Warranty";
+      await setUserState(env, admin.telegram_id, { action: "admin_add_product", step: 5, draft: d });
+      await sendMessage(env, admin.telegram_id, "<b>(5/6)</b> Description \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B (\u1019\u1011\u100A\u1037\u103A\u101B\u1004\u103A <code>-</code>):");
+      return true;
+    }
+    if (state.step === 5) {
+      d.description = text === "-" ? "" : text;
+      await setUserState(env, admin.telegram_id, { action: "admin_add_product", step: 6, draft: d });
+      await sendMessage(env, admin.telegram_id, "<b>(6/6)</b> Usage Guide / \u1021\u101E\u102F\u1036\u1038\u1015\u103C\u102F\u1014\u100A\u103A\u1038 (\u1019\u1011\u100A\u1037\u103A\u101B\u1004\u103A <code>-</code>):");
+      return true;
+    }
+    if (state.step === 6) {
+      const usage = text === "-" ? "" : text;
+      const now = nowSec();
+      await env.DB.prepare(
+        `INSERT INTO bot_products (category, name, price, cost_mmk, stock, warranty, description, usage_guide, delivery_type, active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 99, ?, ?, ?, 'dropship', 1, ?, ?)`
+      ).bind(
+        String(d.category),
+        String(d.name),
+        Number(d.price),
+        Number(d.cost_mmk || 0),
+        String(d.warranty || "24H Warranty"),
+        String(d.description || ""),
+        usage,
+        now,
+        now
+      ).run();
+      invalidateProductsCache();
+      await setUserState(env, admin.telegram_id, null);
+      await sendMessage(
+        env,
+        admin.telegram_id,
+        `Added: <b>${escHtml(String(d.name))}</b> (${fmtMmk(Number(d.price))})`,
+        { inline_keyboard: [[{ text: "Admin Panel", callback_data: "adm:home" }]] }
+      );
+      return true;
+    }
+  }
+  if (state.action === "admin_add_keys") {
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const now = nowSec();
+    for (const key of lines) {
+      await env.DB.prepare(
+        "INSERT INTO bot_stock_keys (product_id, key_text, used, created_at) VALUES (?, ?, 0, ?)"
+      ).bind(state.productId, key, now).run();
+    }
+    const cnt = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM bot_stock_keys WHERE product_id = ? AND used = 0"
+    ).bind(state.productId).first();
+    await env.DB.prepare(
+      "UPDATE bot_products SET stock = ?, delivery_type = 'stock', updated_at = ? WHERE id = ?"
+    ).bind(cnt?.cnt ?? 0, now, state.productId).run();
+    await setUserState(env, admin.telegram_id, null);
+    await sendMessage(
+      env,
+      admin.telegram_id,
+      `Added <b>${lines.length}</b> keys (Stock: ${cnt?.cnt ?? 0})`,
+      { inline_keyboard: [[{ text: "Admin Panel", callback_data: "adm:home" }]] }
+    );
+    return true;
+  }
+  if (state.action === "admin_add_source") {
+    await connectSupplierFromMessage(env, admin.telegram_id, msg, true);
+    return true;
+  }
+  if (state.action === "admin_set_fx") {
+    const nums = text.split(/\s+/).map((x) => Number(x.replace(/[^0-9]/g, "")));
+    const fx = nums[0] || 0;
+    const prof = nums[1] ?? 5e3;
+    if (fx < 1e3) {
+      await sendMessage(env, admin.telegram_id, "\u1025\u1015\u1019\u102C: <code>4500 5000</code>");
+      return true;
+    }
+    await Promise.all([
+      setSetting(env, "fx_rate", String(fx)),
+      setSetting(env, "profit_mmk", String(prof))
+    ]);
+    const updated = await repriceAllByFx(env, fx, prof);
+    invalidateProductsCache();
+    await setUserState(env, admin.telegram_id, null);
+    await sendMessage(
+      env,
+      admin.telegram_id,
+      `FX: <b>${fx}</b> \xB7 Profit: <b>${prof} MMK</b>
+Repriced <b>${updated}</b> products.`,
+      { inline_keyboard: [[{ text: "Admin Panel", callback_data: "adm:home" }]] }
+    );
+    return true;
+  }
+  if (state.action === "admin_set_setting") {
+    if (state.expectPhoto) {
+      if (!photoId) {
+        await sendMessage(env, admin.telegram_id, "QR \u1015\u102F\u1036 (Photo) \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u104B");
+        return true;
+      }
+      await setSetting(env, state.key, photoId);
+    } else {
+      const val = text.toUpperCase() === "OFF" ? "" : text;
+      await setSetting(env, state.key, val);
+    }
+    await setUserState(env, admin.telegram_id, null);
+    await sendMessage(env, admin.telegram_id, `Saved: <b>${escHtml(state.key)}</b>`, {
+      inline_keyboard: [[{ text: "Admin Panel", callback_data: "adm:home" }]]
+    });
+    return true;
+  }
+  if (state.action === "admin_add_coupon") {
+    const parts = text.split(/\s+/);
+    const code = (parts[0] || "").toUpperCase();
+    const discount = Number((parts[1] || "").replace(/[^0-9]/g, ""));
+    const maxUses = Number((parts[2] || "100").replace(/[^0-9]/g, "")) || 100;
+    if (!code || discount < 100) {
+      await sendMessage(env, admin.telegram_id, "\u1025\u1015\u1019\u102C: <code>TM2000 2000 50</code>");
+      return true;
+    }
+    await env.DB.prepare(
+      "INSERT OR REPLACE INTO bot_coupons (code, discount_mmk, max_uses, used_count, active, created_at) VALUES (?, ?, ?, 0, 1, ?)"
+    ).bind(code, discount, maxUses, nowSec()).run();
+    await setUserState(env, admin.telegram_id, null);
+    await sendMessage(
+      env,
+      admin.telegram_id,
+      `Created Coupon: <code>${escHtml(code)}</code> (-${fmtMmk(discount)})`,
+      { inline_keyboard: [[{ text: "Coupons", callback_data: "adm:coupons", style: "primary" }]] }
+    );
+    return true;
+  }
+  if (state.action === "admin_broadcast") {
+    await setUserState(env, admin.telegram_id, null);
+    const users = await env.DB.prepare("SELECT telegram_id FROM bot_users WHERE banned = 0").all();
+    let ok = 0;
+    let fail = 0;
+    for (const u of users.results) {
+      const sent = photoId ? await sendPhoto(env, u.telegram_id, photoId, escHtml(text)) : await sendMessage(env, u.telegram_id, escHtml(text));
+      if (sent.ok) ok++;
+      else fail++;
+    }
+    await sendMessage(
+      env,
+      admin.telegram_id,
+      `Broadcast Done \u2014 Sent: <b>${ok}</b> \xB7 Failed: <b>${fail}</b>`,
+      { inline_keyboard: [[{ text: "Admin Panel", callback_data: "adm:home" }]] }
+    );
+    return true;
+  }
+  return false;
+}
+async function connectSupplierFromMessage(env, adminId, msg, clearState = false) {
+  const parsed = await parseSupplierInputSmart(env, msg);
+  if (!parsed) {
+    if (clearState) {
+      await sendMessage(
+        env,
+        adminId,
+        "API Key \u101E\u102D\u102F\u1037\u1019\u101F\u102F\u1010\u103A API URL \u1015\u102B\u1010\u1032\u1037 Supplier \u1005\u102C\u1000\u102D\u102F Forward (\u101E\u102D\u102F\u1037) Paste \u1015\u102D\u102F\u1037\u1015\u1031\u1038\u1015\u102B\u104B"
+      );
+    }
+    return false;
+  }
+  const settings = await getSettings(env);
+  const fx = Number(settings.fx_rate || 4500);
+  const prof = Number(settings.profit_mmk || 5e3);
+  let sid = 0;
+  if (parsed.apiKey) {
+    const existing = await env.DB.prepare("SELECT id FROM bot_sources WHERE api_key = ? LIMIT 1").bind(parsed.apiKey).first();
+    if (existing) {
+      sid = existing.id;
+      await env.DB.prepare(
+        "UPDATE bot_sources SET name = ?, base_url = ?, auth_header = ?, active = 1 WHERE id = ?"
+      ).bind(parsed.name, parsed.baseUrl, parsed.authHeader, sid).run();
+    }
+  }
+  if (!sid) {
+    const res = await env.DB.prepare(
+      "INSERT INTO bot_sources (name, base_url, api_key, auth_header, fx_rate, profit_mmk, active, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)"
+    ).bind(parsed.name, parsed.baseUrl, parsed.apiKey, parsed.authHeader, fx, prof, nowSec()).run();
+    sid = Number(res.meta?.last_row_id);
+  }
+  if (clearState) await setUserState(env, adminId, null);
+  await sendMessage(env, adminId, `Connecting <b>${escHtml(parsed.name)}</b>...`);
+  const src = await env.DB.prepare("SELECT * FROM bot_sources WHERE id = ?").bind(sid).first();
+  const syncRes = src ? await syncSupplierSource(env, src, parsed.docsUrl) : null;
+  invalidateProductsCache();
+  await sendMessage(
+    env,
+    adminId,
+    syncRes?.ok ? `<b>Connected & Synced (${escHtml(parsed.name)})</b>
+Total: ${syncRes.total} \xB7 New: ${syncRes.created} \xB7 Updated: ${syncRes.updated}` : `<b>Saved (${escHtml(parsed.name)}) \u2014 Sync Failed</b>
+<code>${escHtml(syncRes?.error || "check URL/key")}</code>`,
+    {
+      inline_keyboard: [
+        [
+          { text: "Supplier APIs", callback_data: "adm:sources", style: "primary" },
+          { text: "Shop", callback_data: "shop:cats", style: "success" }
+        ]
+      ]
+    }
+  );
+  return true;
+}
+
+// src/index.ts
+var seenUpdates = /* @__PURE__ */ new Set();
+function markSeen(updateId) {
+  if (seenUpdates.has(updateId)) return false;
+  seenUpdates.add(updateId);
+  if (seenUpdates.size > 500) {
+    const first = seenUpdates.values().next().value;
+    if (first !== void 0) seenUpdates.delete(first);
+  }
+  return true;
+}
+async function processUpdate(env, update) {
+  if (!markSeen(update.update_id)) return;
+  if (update.callback_query) {
+    const cb = update.callback_query;
+    void answerCallback(env, cb.id);
+    const [user, settings] = await Promise.all([getUserFast(env, cb.from), getSettings(env)]);
+    if (user.banned) return;
+    if (isAdmin(env, user.telegram_id)) {
+      if (await handleAdminCallback(env, cb, user, settings)) return;
+    }
+    await handleCustomerCallback(env, cb, user, settings);
+    return;
+  }
+  if (update.message && update.message.from && update.message.chat.type === "private") {
+    const msg = update.message;
+    const text = (msg.text || "").trim();
+    const isStart = text.startsWith("/start");
+    const [user, settings] = await Promise.all([
+      getUserFast(env, msg.from, isStart),
+      getSettings(env)
+    ]);
+    if (user.banned) return;
+    const adminUser = isAdmin(env, user.telegram_id);
+    if (isStart) {
+      if (!await ensureChannelJoined(env, user.telegram_id, settings)) return;
+      await showMainMenu(env, user, settings);
+      return;
+    }
+    if (text === "/admin" && adminUser) {
+      await showAdminHome(env, user.telegram_id);
+      return;
+    }
+    if (text === "/orders") {
+      await showOrderHistory(env, user.telegram_id, 0);
+      return;
+    }
+    if (text === "/wallet") {
+      await showWalletHome(env, user);
+      return;
+    }
+    if (text.startsWith("/search")) {
+      const q = text.replace(/^\/search\s*/i, "");
+      await handleSearchQuery(env, user.telegram_id, q);
+      return;
+    }
+    if (adminUser && msg.reply_to_message) {
+      if (await handleAdminReplyMessage(env, msg, user.telegram_id)) return;
+    }
+    const state = parseUserState(user.state);
+    if (state) {
+      if (adminUser && state.action.startsWith("admin_")) {
+        if (await handleAdminStateMessage(env, msg, user, state)) return;
+      }
+      if (await handleCustomerStateMessage(env, msg, user, state, settings)) return;
+    }
+    if (adminUser && isLikelySupplierForward(msg)) {
+      if (await connectSupplierFromMessage(env, user.telegram_id, msg, false)) return;
+    }
+    if (!await ensureChannelJoined(env, user.telegram_id, settings)) return;
+    await showMainMenu(env, user, settings);
+  }
+}
+var index_default = {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname === "/health") {
+      return Response.json({ ok: true, bot: "tmtech-telegram-bot" });
+    }
+    if (url.pathname === "/setup-webhook") {
+      const provided = url.searchParams.get("secret") || "";
+      if (!env.WEBHOOK_SECRET || provided !== env.WEBHOOK_SECRET) {
+        return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      }
+      const webhookUrl = `${url.origin}/webhook`;
+      const res = await setWebhook(env, webhookUrl, env.WEBHOOK_SECRET);
+      return Response.json({ ...res, webhookUrl });
+    }
+    if (url.pathname === "/webhook" && request.method === "POST") {
+      if (env.WEBHOOK_SECRET) {
+        const hdr = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
+        if (hdr !== env.WEBHOOK_SECRET) {
+          return new Response("Forbidden", { status: 403 });
+        }
+      }
+      let update;
+      try {
+        update = await request.json();
+      } catch {
+        return new Response("Bad Request", { status: 400 });
+      }
+      ctx.waitUntil(
+        processUpdate(env, update).catch((err) => console.error("update error:", err))
+      );
+      return new Response("OK", { status: 200 });
+    }
+    return new Response("TM-Tech Bot Active", { status: 200 });
+  },
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(runCleanupCron(env));
+  }
+};
+export {
+  index_default as default
+};
