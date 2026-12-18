@@ -2,7 +2,6 @@
   "name": "tmtech-bot",
   "main": "worker.js",
   "compatibility_date": "2026-11-01",
-  "keep_vars": true,
   "observability": {
     "enabled": true
   },
@@ -16,6 +15,20 @@
   "ai": {
     "binding": "AI"
   },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "STOCK_LOCKER",
+        "class_name": "StockLocker"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["StockLocker"]
+    }
+  ],
   "triggers": {
     "crons": ["*/15 * * * *"]
   }
