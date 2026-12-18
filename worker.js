@@ -1426,7 +1426,8 @@ async function discoverFromSwagger(origin, docsUrl) {
   for (const specUrl of [...new Set(specCandidates)].slice(0, 5)) {
     try {
       const res = await fetch(specUrl, {
-        headers: { Accept: "application/json, text/javascript, */*", "User-Agent": "TM-Tech-Bot/2.0" }
+        headers: { Accept: "application/json, text/javascript, */*", "User-Agent": "TM-Tech-Bot/2.0" },
+        signal: AbortSignal.timeout(6e3)
       });
       if (!res.ok) continue;
       const body = await res.text();
@@ -1625,21 +1626,34 @@ function buildAuthAttempts(baseUrl, apiKey, authHint) {
   });
   return all;
 }
-async function tryFetchJsonFromUrl(baseUrl, apiKey, authHint) {
-  const attempts = buildAuthAttempts(baseUrl, apiKey, authHint);
+async function tryFetchJsonFromUrl(baseUrl, apiKey, authHint, budget, maxAttempts = 4) {
+  const attempts = buildAuthAttempts(baseUrl, apiKey, authHint).slice(0, maxAttempts);
   let lastErr = "fetch_failed";
   for (const att of attempts) {
+    if (budget.left <= 0) {
+      return { ok: false, error: lastErr || "request_limit_reached" };
+    }
+    budget.left--;
     try {
       const res = await fetch(att.url, {
         method: att.method || "GET",
         headers: att.headers,
-        body: att.body
+        body: att.body,
+        signal: AbortSignal.timeout(8e3)
       });
       const ct = (res.headers.get("content-type") || "").toLowerCase();
       const rawBody = await res.text();
       const trimmed = rawBody.trim();
       if (!res.ok) {
-        lastErr = `HTTP ${res.status}`;
+        let apiMsg = "";
+        if (trimmed.startsWith("{")) {
+          try {
+            const errObj = JSON.parse(trimmed);
+            apiMsg = String(errObj.message || errObj.error || "");
+          } catch {
+          }
+        }
+        lastErr = apiMsg ? `HTTP ${res.status}: ${apiMsg}` : `HTTP ${res.status}`;
         continue;
       }
       if (ct.includes("text/html") || trimmed.startsWith("<")) {
@@ -1651,7 +1665,10 @@ async function tryFetchJsonFromUrl(baseUrl, apiKey, authHint) {
       if (items.length > 0) {
         return { ok: true, data: parsed, resolvedAuth: att.authTag };
       }
-      lastErr = parsed && typeof parsed === "object" && (parsed.message || parsed.error) || "JSON \u1011\u1032 Product \u1019\u1010\u103D\u1031\u1037\u1015\u102B";
+      if (parsed && typeof parsed === "object" && (parsed.success === true || Array.isArray(parsed.products) || Array.isArray(parsed.data))) {
+        return { ok: true, data: parsed, resolvedAuth: att.authTag };
+      }
+      lastErr = parsed && typeof parsed === "object" && String(parsed.message || parsed.error || "") || "JSON \u1011\u1032 Product \u1019\u1010\u103D\u1031\u1037\u1015\u102B";
     } catch (err) {
       lastErr = err instanceof Error ? err.message : "network_error";
     }
@@ -1659,6 +1676,7 @@ async function tryFetchJsonFromUrl(baseUrl, apiKey, authHint) {
   return { ok: false, error: String(lastErr) };
 }
 async function fetchSupplierJson(source, docsUrl) {
+  const budget = { left: 14 };
   const urlsToTry = [];
   const addUrl = (u) => {
     if (u && !urlsToTry.includes(u)) urlsToTry.push(u);
@@ -1678,20 +1696,26 @@ async function fetchSupplierJson(source, docsUrl) {
   } else if (source.base_url.includes("canboso.com") || /^tgb_/i.test(source.api_key)) {
     addUrl(`${origin || "https://canboso.com"}/api/v2/telegram-buyer/products`);
   }
-  let authHint = source.auth_header || "AUTO";
+  const authHint = source.auth_header || "AUTO";
   let lastErr = "fetch_failed";
   for (const u of urlsToTry) {
-    const r = await tryFetchJsonFromUrl(u, source.api_key, authHint);
+    const r = await tryFetchJsonFromUrl(u, source.api_key, authHint, budget, 4);
     if (r.ok) return { ok: true, data: r.data, resolvedUrl: u, resolvedAuth: r.resolvedAuth };
     lastErr = r.error || lastErr;
   }
-  if (origin) {
-    const discovered = await discoverFromSwagger(origin, docsUrl || (isDocsOrSocialUrl(source.base_url) ? source.base_url : void 0));
-    if (discovered) {
+  if (origin && budget.left >= 4) {
+    budget.left -= 2;
+    const discovered = await discoverFromSwagger(
+      origin,
+      docsUrl || (isDocsOrSocialUrl(source.base_url) ? source.base_url : void 0)
+    );
+    if (discovered && !urlsToTry.includes(discovered.url)) {
       const r = await tryFetchJsonFromUrl(
         discovered.url,
         source.api_key,
-        discovered.authHeader || authHint
+        discovered.authHeader || authHint,
+        budget,
+        2
       );
       if (r.ok) {
         return {
@@ -1708,19 +1732,18 @@ async function fetchSupplierJson(source, docsUrl) {
       "/api/v1/products",
       "/api/v2/products",
       "/api/products",
-      "/products",
-      "/api/v2/telegram-buyer/products",
-      "/api/v2"
+      "/api/v2/telegram-buyer/products"
     ];
     for (const p of commonPaths) {
+      if (budget.left <= 0) break;
       const cand = `${origin}${p}`;
       if (urlsToTry.includes(cand)) continue;
-      const r = await tryFetchJsonFromUrl(cand, source.api_key, authHint);
+      const r = await tryFetchJsonFromUrl(cand, source.api_key, authHint, budget, 2);
       if (r.ok) return { ok: true, data: r.data, resolvedUrl: cand, resolvedAuth: r.resolvedAuth };
       lastErr = r.error || lastErr;
     }
   }
-  return { ok: false, error: `${lastErr} (${source.base_url})` };
+  return { ok: false, error: `${lastErr} (${urlsToTry[0] || source.base_url})` };
 }
 async function syncSupplierSource(env, source, docsUrl) {
   const fetched = await fetchSupplierJson(source, docsUrl);
@@ -1730,7 +1753,7 @@ async function syncSupplierSource(env, source, docsUrl) {
   const rootCurrency = detectRootCurrency(fetched.data);
   const items = extractItems(fetched.data).map(flattenItem);
   if (!items.length) {
-    return { ok: false, total: 0, created: 0, updated: 0, skipped: 0, error: "API JSON \u1011\u1032 Product \u1005\u102C\u101B\u1004\u103A\u1038 \u1019\u1010\u103D\u1031\u1037\u1015\u102B" };
+    return { ok: false, total: 0, created: 0, updated: 0, skipped: 0, error: "API \u1001\u103B\u102D\u1010\u103A\u1019\u102D\u1015\u1031\u1019\u101A\u1037\u103A Product 0 \u1001\u102F\u1015\u1032 \u101B\u103E\u102D\u1014\u1031\u1015\u102B\u1010\u101A\u103A" };
   }
   const existing = await env.DB.prepare("SELECT * FROM bot_products WHERE source_id = ?").bind(source.id).all();
   const existingMap = /* @__PURE__ */ new Map();
@@ -1741,6 +1764,7 @@ async function syncSupplierSource(env, source, docsUrl) {
   let created = 0;
   let updated = 0;
   let skipped = 0;
+  const stmts = [];
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     const extId = pickStr(it, ["productId", "id", "product_id", "service", "sku", "code", "slug"]) || `item_${i + 1}`;
@@ -1775,25 +1799,27 @@ async function syncSupplierSource(env, source, docsUrl) {
     const usageGuide = pickStr(it, ["usage_guide", "instructions", "guide", "how_to_use", "note", "tutorial"]);
     const prev = existingMap.get(extId);
     if (!prev) {
-      await env.DB.prepare(
-        `INSERT INTO bot_products
-          (source_id, external_id, category, name, price, cost_mmk, source_price_usd, stock, warranty, description, usage_guide, delivery_type, active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dropship', 1, ?, ?)`
-      ).bind(
-        source.id,
-        extId,
-        category,
-        name,
-        sellPrice,
-        costMmk,
-        usdRef,
-        stock,
-        warranty,
-        description,
-        usageGuide,
-        now,
-        now
-      ).run();
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO bot_products
+            (source_id, external_id, category, name, price, cost_mmk, source_price_usd, stock, warranty, description, usage_guide, delivery_type, active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dropship', 1, ?, ?)`
+        ).bind(
+          source.id,
+          extId,
+          category,
+          name,
+          sellPrice,
+          costMmk,
+          usdRef,
+          stock,
+          warranty,
+          description,
+          usageGuide,
+          now,
+          now
+        )
+      );
       created++;
     } else {
       const changed = prev.name !== name || prev.category !== category || prev.price !== sellPrice || prev.cost_mmk !== costMmk || prev.stock !== stock || prev.warranty !== warranty || prev.description !== description || prev.usage_guide !== usageGuide;
@@ -1801,25 +1827,30 @@ async function syncSupplierSource(env, source, docsUrl) {
         skipped++;
         continue;
       }
-      await env.DB.prepare(
-        `UPDATE bot_products
-         SET category = ?, name = ?, price = ?, cost_mmk = ?, source_price_usd = ?, stock = ?, warranty = ?, description = ?, usage_guide = ?, updated_at = ?
-         WHERE id = ?`
-      ).bind(
-        category,
-        name,
-        sellPrice,
-        costMmk,
-        usdRef,
-        stock,
-        warranty,
-        description,
-        usageGuide,
-        now,
-        prev.id
-      ).run();
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE bot_products
+           SET category = ?, name = ?, price = ?, cost_mmk = ?, source_price_usd = ?, stock = ?, warranty = ?, description = ?, usage_guide = ?, updated_at = ?
+           WHERE id = ?`
+        ).bind(
+          category,
+          name,
+          sellPrice,
+          costMmk,
+          usdRef,
+          stock,
+          warranty,
+          description,
+          usageGuide,
+          now,
+          prev.id
+        )
+      );
       updated++;
     }
+  }
+  for (let i = 0; i < stmts.length; i += 50) {
+    await env.DB.batch(stmts.slice(i, i + 50));
   }
   await env.DB.prepare(
     "UPDATE bot_sources SET last_synced_at = ?, base_url = ?, auth_header = ? WHERE id = ?"
@@ -2589,8 +2620,20 @@ async function connectSupplierFromMessage(env, adminId, msg, clearState = false)
   }
   if (clearState) await setUserState(env, adminId, null);
   await sendMessage(env, adminId, `Connecting <b>${escHtml(parsed.name)}</b>...`);
-  const src = await env.DB.prepare("SELECT * FROM bot_sources WHERE id = ?").bind(sid).first();
-  const syncRes = src ? await syncSupplierSource(env, src, parsed.docsUrl) : null;
+  let syncRes = null;
+  try {
+    const src = await env.DB.prepare("SELECT * FROM bot_sources WHERE id = ?").bind(sid).first();
+    syncRes = src ? await syncSupplierSource(env, src, parsed.docsUrl) : null;
+  } catch (err) {
+    syncRes = {
+      ok: false,
+      total: 0,
+      created: 0,
+      updated: 0,
+      skipped: 0,
+      error: err instanceof Error ? err.message : "sync_exception"
+    };
+  }
   invalidateProductsCache();
   await sendMessage(
     env,
