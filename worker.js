@@ -1165,6 +1165,12 @@ async function syncAllActiveSuppliers(env) {
   }
 }
 async function recategorizeAllProducts(env) {
+  await env.DB.prepare(
+    `DELETE FROM bot_products
+     WHERE id NOT IN (
+       SELECT MAX(id) FROM bot_products GROUP BY LOWER(TRIM(name)), price
+     ) AND id NOT IN (SELECT DISTINCT product_id FROM bot_orders)`
+  ).run();
   const rows = await env.DB.prepare("SELECT id, name, category FROM bot_products").all();
   const now = nowSec();
   const stmts = [];
@@ -1264,9 +1270,13 @@ async function showMainMenu(env, user, settings, editMsgId) {
   const storeName = settings.store_name || "TM-Tech Store";
   const uname = user.username ? `@${escHtml(user.username)}` : escHtml(user.first_name || "Customer");
   const text = `<b>${escHtml(storeName)}</b>
+<i>Premium Digital Accounts &amp; Subscriptions</i>
+
 Account: ${uname}
 ID: <code>${user.telegram_id}</code>
-Balance: <b>${fmtMmk(user.balance)}</b>`;
+Balance: <b>${fmtMmk(user.balance)}</b>
+
+\u1021\u1031\u102C\u1000\u103A\u1015\u102B \u1001\u101C\u102F\u1010\u103A\u1019\u103B\u102C\u1038\u1019\u103E \u101B\u103D\u1031\u1038\u1001\u103B\u101A\u103A\u1021\u101E\u102F\u1036\u1038\u1015\u103C\u102F\u1014\u102D\u102F\u1004\u103A\u1015\u102B\u101E\u100A\u103A`;
   const kb = mainMenuKeyboard(isAdmin(env, user.telegram_id));
   if (editMsgId) {
     await editMessageText(env, user.telegram_id, editMsgId, text, kb);
@@ -1304,7 +1314,7 @@ async function showCategories(env, chatId, editMsgId) {
   ]);
   const text = `<b>Categories</b>
 
-\u1021\u1019\u103B\u102D\u102F\u1038\u1021\u1005\u102C\u1038 \u101B\u103D\u1031\u1038\u1001\u103B\u101A\u103A\u1015\u102B`;
+\u101D\u101A\u103A\u101A\u1030\u101C\u102D\u102F\u101E\u1031\u102C \u1021\u1019\u103B\u102D\u102F\u1038\u1021\u1005\u102C\u1038\u1000\u102D\u102F \u1021\u1031\u102C\u1000\u103A\u1019\u103E \u101B\u103D\u1031\u1038\u1001\u103B\u101A\u103A\u1015\u102B`;
   if (editMsgId) await editMessageText(env, chatId, editMsgId, text, { inline_keyboard: buttons });
   else await sendMessage(env, chatId, text, { inline_keyboard: buttons });
 }
@@ -1316,7 +1326,7 @@ async function showCategoryProducts(env, chatId, category, page, editMsgId) {
   const items = filtered.slice(offset, offset + perPage);
   const buttons = items.map((p) => [
     {
-      text: `${p.name.slice(0, 32)} \xB7 ${Math.round(p.price / 1e3)}k (${p.stock})`,
+      text: `${p.name.slice(0, 26)} \xB7 ${Math.round(p.price).toLocaleString("en-US")} Ks (${p.stock})`,
       callback_data: `shop:prod:${p.id}`,
       style: p.stock > 0 ? "success" : "danger"
     }
@@ -1713,7 +1723,7 @@ async function handleSearchQuery(env, chatId, keyword) {
   }
   const buttons = rows.results.map((p) => [
     {
-      text: `${p.name.slice(0, 32)} \xB7 ${Math.round(p.price / 1e3)}k`,
+      text: `${p.name.slice(0, 28)} \xB7 ${Math.round(p.price).toLocaleString("en-US")} Ks`,
       callback_data: `shop:prod:${p.id}`,
       style: p.stock > 0 ? "success" : "danger"
     }
@@ -2214,7 +2224,7 @@ async function handleAdminCallback(env, cb, admin, settings) {
     }
     const buttons = rows.results.map((o) => [
       {
-        text: `${o.order_no} \xB7 ${o.product_name.slice(0, 20)} (${Math.round(o.total_amount / 1e3)}k)`,
+        text: `${o.order_no} \xB7 ${o.product_name.slice(0, 18)} (${Math.round(o.total_amount).toLocaleString("en-US")} Ks)`,
         callback_data: `adm:ord:ok:${o.id}`
       },
       { text: "Reject", callback_data: `adm:ord:no:${o.id}`, style: "danger" }
@@ -2445,7 +2455,7 @@ ${turnOn ? "All products enabled." : "All products hidden \u2014 tap any categor
       const tag = p.active === -1 ? "\u274C" : p.stock <= 0 ? "\u23F3" : "\u2705";
       return [
         {
-          text: `${tag} ${p.name.slice(0, 28)} \xB7 ${Math.round(p.price / 1e3)}k`,
+          text: `${tag} ${p.name.slice(0, 24)} \xB7 ${Math.round(p.price).toLocaleString("en-US")} Ks`,
           callback_data: `adm:ptog:${p.id}:${encCat}:${page}`,
           style: isShown ? "success" : "danger"
         }
@@ -2670,7 +2680,7 @@ AI Help: ${aiOn ? "ON" : "OFF"}`;
   if (data === "adm:coupons") {
     const rows = await env.DB.prepare("SELECT * FROM bot_coupons ORDER BY created_at DESC LIMIT 10").all();
     const buttons = rows.results.map((c) => [
-      { text: `${c.code} (-${Math.round(c.discount_mmk / 1e3)}k \xB7 ${c.used_count}/${c.max_uses})`, callback_data: `adm:cpn:del:${c.code}` }
+      { text: `${c.code} (-${Math.round(c.discount_mmk).toLocaleString("en-US")} Ks \xB7 ${c.used_count}/${c.max_uses})`, callback_data: `adm:cpn:del:${c.code}` }
     ]);
     buttons.push([{ text: "+ Add Coupon", callback_data: "adm:cpn:add", style: "success" }]);
     buttons.push([{ text: "Back", callback_data: "adm:home", style: "primary" }]);
