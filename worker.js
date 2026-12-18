@@ -2428,6 +2428,15 @@ function scoreProductForQuery(p, qLower, budgetMax) {
   }
   return score;
 }
+function formatAiReplyHtml(raw) {
+  const cleaned = raw.replace(/\n?RECOMMEND_IDS:.*$/is, "").replace(/\[ID:\s*\d+\]\s*/gi, "").trim();
+  if (!cleaned) return "";
+  let html = escHtml(cleaned);
+  html = html.replace(/\*\*([^\n*]+?)\*\*/g, "<b>$1</b>");
+  html = html.replace(/`([^\n`]+?)`/g, "<code>$1</code>");
+  html = html.replace(/^(\s*)[*\-]\s+/gm, "$1\u2022 ");
+  return html;
+}
 var _aiHistoryTableReady = false;
 async function ensureAiHistoryTable(env) {
   if (_aiHistoryTableReady) return;
@@ -2557,7 +2566,7 @@ ${userCtxLines.join("\n")}` : "",
 ${catSummary}` : "",
     `Most Relevant In-Stock Products (never invent prices or items not listed here):
 ${catalogLines}`,
-    `At the VERY END of your reply on its own last line, ONLY if you recommended specific in-stock products from the list above, output their numeric IDs as: RECOMMEND_IDS: 12, 34 (max 3 IDs). Otherwise omit that line.`
+    `Formatting: Never write [ID:...] inside your visible message text \u2014 only mention product names and MMK prices cleanly. At the VERY END of your reply on its own last line, ONLY if you recommended specific in-stock products from the list above, output their numeric IDs as: RECOMMEND_IDS: 12, 34 (max 3 IDs). Otherwise omit that line.`
   ].filter(Boolean).join("\n\n");
   const chatMessages = [
     { role: "system", content: systemPrompt },
@@ -2571,18 +2580,91 @@ ${catalogLines}`,
     "@cf/meta/llama-3.1-8b-instruct"
   ];
   let rawReply = "";
-  for (const model of models) {
-    if (rawReply) break;
-    try {
-      const out = await env.AI.run(model, {
-        messages: chatMessages,
-        max_tokens: 1200,
-        temperature: 0.6
-      });
-      const textOut = (out?.response ?? out?.choices?.[0]?.message?.content ?? "").trim();
-      if (textOut) rawReply = textOut;
-    } catch (err) {
-      console.error("Workers AI error:", model, err);
+  if (streamChatId) {
+    for (const model of models) {
+      if (rawReply) break;
+      try {
+        const streamOut = await env.AI.run(model, {
+          messages: chatMessages,
+          max_tokens: 1200,
+          temperature: 0.6,
+          stream: true
+        });
+        if (streamOut && typeof streamOut.getReader === "function") {
+          const reader = streamOut.getReader();
+          const decoder = new TextDecoder();
+          const draftId = Math.max(1, Math.floor(Date.now() % 1e9));
+          await clearAiStreamStop(streamChatId, draftId);
+          let acc = "";
+          let buf = "";
+          let lastFlush = 0;
+          let stoppedByUser = false;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split("\n");
+            buf = lines.pop() || "";
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed.startsWith("data:")) continue;
+              const payload = trimmed.slice(5).trim();
+              if (!payload || payload === "[DONE]") continue;
+              try {
+                const parsed = JSON.parse(payload);
+                const chunk = parsed.response ?? parsed.choices?.[0]?.delta?.content ?? "";
+                if (chunk) acc += chunk;
+              } catch {
+              }
+            }
+            const nowMs = Date.now();
+            const previewHtml = formatAiReplyHtml(acc);
+            if (previewHtml && nowMs - lastFlush >= 320) {
+              lastFlush = nowMs;
+              if (await isAiStreamStopped(streamChatId, draftId)) {
+                stoppedByUser = true;
+                try {
+                  await reader.cancel();
+                } catch {
+                }
+                break;
+              }
+              await sendMessageDraft(env, streamChatId, draftId, previewHtml, true);
+            }
+          }
+          if (stoppedByUser) {
+            await clearAiStreamStop(streamChatId, draftId);
+            const partial = acc.replace(/\n?RECOMMEND_IDS:.*$/is, "").replace(/\[ID:\s*\d+\]\s*/gi, "").trim();
+            const finalStopped = partial ? `${partial}
+
+\u23F9 (AI \u1016\u103C\u1031\u1000\u103C\u102C\u1038\u1019\u103E\u102F\u1000\u102D\u102F \u101B\u1015\u103A\u1010\u1014\u1037\u103A\u101C\u102D\u102F\u1000\u103A\u1015\u102B\u1015\u103C\u102E)` : "\u23F9 AI \u1016\u103C\u1031\u1000\u103C\u102C\u1038\u1019\u103E\u102F\u1000\u102D\u102F \u101B\u1015\u103A\u1010\u1014\u1037\u103A\u101C\u102D\u102F\u1000\u103A\u1015\u102B\u1015\u103C\u102E\u104B";
+            await sendMessageDraft(env, streamChatId, draftId, formatAiReplyHtml(finalStopped), false);
+            return { answer: finalStopped, recommended: [] };
+          }
+          if (acc.trim()) {
+            rawReply = acc.trim();
+            await sendMessageDraft(env, streamChatId, draftId, formatAiReplyHtml(rawReply), false);
+          }
+        }
+      } catch (err) {
+        console.error("Workers AI stream error:", model, err);
+      }
+    }
+  }
+  if (!rawReply) {
+    for (const model of models) {
+      if (rawReply) break;
+      try {
+        const out = await env.AI.run(model, {
+          messages: chatMessages,
+          max_tokens: 1200,
+          temperature: 0.6
+        });
+        const textOut = (out?.response ?? out?.choices?.[0]?.message?.content ?? "").trim();
+        if (textOut) rawReply = textOut;
+      } catch (err) {
+        console.error("Workers AI error:", model, err);
+      }
     }
   }
   if (!rawReply) {
@@ -5312,7 +5394,7 @@ async function handleCustomerStateMessage(env, msg, user, state, settings) {
       photoId,
       user.telegram_id
     );
-    await sendMessage(env, user.telegram_id, escHtml(tutorAns), {
+    await sendMessage(env, user.telegram_id, formatAiReplyHtml(tutorAns), {
       inline_keyboard: [
         [
           { text: "\u{1F4E6} View Order", callback_data: `orders:view:${o.id}`, style: "primary" },
@@ -5348,7 +5430,7 @@ async function handleCustomerStateMessage(env, msg, user, state, settings) {
       { text: "\u{1F6CD} \u101D\u101A\u103A\u101A\u1030\u101B\u1014\u103A", callback_data: "shop:cats", style: "primary" },
       { text: "Home", callback_data: "home:menu", style: "primary" }
     ]);
-    await sendMessage(env, user.telegram_id, escHtml(res.answer), {
+    await sendMessage(env, user.telegram_id, formatAiReplyHtml(res.answer), {
       inline_keyboard: aiRows
     });
     return true;
