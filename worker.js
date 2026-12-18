@@ -90,10 +90,8 @@ async function setWebhook(env, webhookUrl, secretToken) {
   await tgCall(env, "setMyCommands", {
     commands: [
       { command: "start", description: "\u1015\u1004\u103A\u1019 Menu \u1016\u103D\u1004\u1037\u103A\u101B\u1014\u103A" },
-      { command: "search", description: "\u1015\u1005\u1039\u1005\u100A\u103A\u1038\u101B\u103E\u102C\u101B\u1014\u103A (\u1025\u1015\u1019\u102C /search gpt)" },
       { command: "orders", description: "\u1000\u103B\u103D\u1014\u103A\u102F\u1015\u103A\u104F Order \u1019\u103B\u102C\u1038\u1000\u103C\u100A\u1037\u103A\u101B\u1014\u103A" },
-      { command: "wallet", description: "Wallet \u101C\u1000\u103A\u1000\u103B\u1014\u103A\u1004\u103D\u1031 / \u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A\u101B\u1014\u103A" },
-      { command: "admin", description: "Admin Panel (\u1006\u102D\u102F\u1004\u103A\u101B\u103E\u1004\u103A\u101E\u102E\u1038\u101E\u1014\u1037\u103A)" }
+      { command: "wallet", description: "Wallet \u101C\u1000\u103A\u1000\u103B\u1014\u103A\u1004\u103D\u1031 / \u1004\u103D\u1031\u1016\u103C\u100A\u1037\u103A\u101B\u1014\u103A" }
     ]
   });
   return { ok: res.ok, description: res.description };
@@ -238,23 +236,43 @@ async function runCleanupCron(env) {
 
 // src/supplier.ts
 var BRAND_RULES = [
-  ["ChatGPT", /\b(chatgpt|gpt|openai)\b/i],
-  ["Gemini", /\b(gemini|google ai|google one)\b/i],
+  ["ChatGPT", /\b(chatgpt|gpt|openai|sora)\b/i],
+  ["Gemini", /\b(gemini|google ai|google one|veo)\b/i],
   ["Claude", /\b(claude|anthropic)\b/i],
   ["CapCut", /\bcapcut\b/i],
   ["Canva", /\bcanva\b/i],
-  ["VPN", /\b(vpn|nordvpn|expressvpn|surfshark|outline|v2ray|warp|mullvad)\b/i],
+  ["VPN", /\b(vpn|nordvpn|expressvpn|surfshark|outline|v2ray|warp|mullvad|proton|hma|hidemyass|windscribe)\b/i],
   ["Netflix", /\bnetflix\b/i],
   ["Spotify", /\bspotify\b/i],
   ["YouTube", /\b(youtube|yt premium)\b/i],
-  ["Adobe", /\b(adobe|photoshop|creative cloud|premiere)\b/i],
+  ["Adobe", /\b(adobe|photoshop|creative cloud|premiere|lightroom|illustrator)\b/i],
   ["Midjourney", /\bmidjourney\b/i],
   ["ElevenLabs", /\b(elevenlabs|11\s*labs)\b/i],
   ["Cursor", /\bcursor\b/i],
   ["Perplexity", /\bperplexity\b/i],
   ["Notion", /\bnotion\b/i],
   ["Telegram", /\b(telegram|tg premium)\b/i],
-  ["Microsoft", /\b(office 365|microsoft 365|windows|copilot)\b/i]
+  ["Microsoft", /\b(office 365|microsoft|windows|copilot|xbox)\b/i],
+  ["Disney+", /\bdisney\b/i],
+  ["Prime Video", /\b(prime video|amazon prime)\b/i],
+  ["Crunchyroll", /\bcrunchyroll\b/i],
+  ["Apple", /\b(apple|icloud)\b/i],
+  ["Discord", /\bdiscord\b/i],
+  ["Steam", /\bsteam\b/i],
+  ["TikTok", /\btiktok\b/i],
+  ["Facebook", /\bfacebook\b/i],
+  ["Instagram", /\binstagram\b/i],
+  ["Grok / X", /\b(grok|xai|x premium|twitter)\b/i],
+  ["Zoom", /\bzoom\b/i],
+  ["Duolingo", /\bduolingo\b/i],
+  ["Grammarly", /\bgrammarly\b/i],
+  ["LinkedIn", /\blinkedin\b/i],
+  ["Figma", /\bfigma\b/i],
+  ["GitHub", /\bgithub\b/i],
+  ["Suno", /\bsuno\b/i],
+  ["Runway", /\brunway\b/i],
+  ["Picsart", /\bpicsart\b/i],
+  ["TradingView", /\btradingview\b/i]
 ];
 function detectBrandCategory(name, rawCategory) {
   const hay = `${rawCategory ?? ""} ${name}`;
@@ -269,67 +287,70 @@ function calcMmkPrice(usd, fxRate, profitMmk) {
   const raw = usd * fxRate + profitMmk;
   return Math.max(1e3, Math.ceil(raw / 1e3) * 1e3);
 }
-var BRAND_DOMAINS = [
-  [/\b(chatgpt|openai|gpt|sora)\b/i, "chatgpt.com"],
-  [/\b(gemini|google ai|google one|veo)\b/i, "gemini.google.com"],
-  [/\b(claude|anthropic)\b/i, "claude.ai"],
-  [/\bcapcut\b/i, "capcut.com"],
-  [/\bcanva\b/i, "canva.com"],
-  [/\bnetflix\b/i, "netflix.com"],
-  [/\bspotify\b/i, "spotify.com"],
-  [/\b(youtube|yt premium)\b/i, "youtube.com"],
-  [/\b(adobe|photoshop|creative cloud|premiere|lightroom|illustrator)\b/i, "adobe.com"],
-  [/\bmidjourney\b/i, "midjourney.com"],
-  [/\b(elevenlabs|11\s*labs)\b/i, "elevenlabs.io"],
-  [/\bcursor\b/i, "cursor.com"],
-  [/\bperplexity\b/i, "perplexity.ai"],
-  [/\bnotion\b/i, "notion.so"],
-  [/\b(telegram|tg premium)\b/i, "telegram.org"],
-  [/\b(office 365|microsoft|windows|copilot|xbox)\b/i, "microsoft.com"],
-  [/\bnordvpn\b/i, "nordvpn.com"],
-  [/\bexpressvpn\b/i, "expressvpn.com"],
-  [/\bsurfshark\b/i, "surfshark.com"],
-  [/\b(hma|hidemyass)\b/i, "hidemyass.com"],
-  [/\bwindscribe\b/i, "windscribe.com"],
-  [/\bmullvad\b/i, "mullvad.net"],
-  [/\bproton\b/i, "proton.me"],
-  [/\bdisney\b/i, "disneyplus.com"],
-  [/\b(prime video|amazon prime)\b/i, "primevideo.com"],
-  [/\b(hbo|max)\b/i, "max.com"],
-  [/\bcrunchyroll\b/i, "crunchyroll.com"],
-  [/\b(apple|icloud)\b/i, "apple.com"],
-  [/\bdiscord\b/i, "discord.com"],
-  [/\bsteam\b/i, "steampowered.com"],
-  [/\btiktok\b/i, "tiktok.com"],
-  [/\bfacebook\b/i, "facebook.com"],
-  [/\binstagram\b/i, "instagram.com"],
-  [/\b(grok|xai)\b/i, "x.ai"],
-  [/\b(twitter|x premium)\b/i, "x.com"],
-  [/\bzoom\b/i, "zoom.us"],
-  [/\bduolingo\b/i, "duolingo.com"],
-  [/\bgrammarly\b/i, "grammarly.com"],
-  [/\blinkedin\b/i, "linkedin.com"],
-  [/\bfigma\b/i, "figma.com"],
-  [/\bgithub\b/i, "github.com"],
-  [/\bsuno\b/i, "suno.com"],
-  [/\brunway\b/i, "runwayml.com"],
-  [/\bkling\b/i, "klingai.com"],
-  [/\bpoe\b/i, "poe.com"],
-  [/\bquillbot\b/i, "quillbot.com"],
-  [/\bpicsart\b/i, "picsart.com"],
-  [/\btradingview\b/i, "tradingview.com"],
-  [/\bchess\b/i, "chess.com"],
-  [/\bgoogle\b/i, "google.com"]
+var HD_ICON = (slug) => `https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/${slug}.png`;
+var FAV_ICON = (domain) => `https://www.google.com/s2/favicons?domain=${domain}&sz=256`;
+var BRAND_PHOTO_MAP = [
+  [/\b(chatgpt|openai|gpt|sora)\b/i, HD_ICON("openai")],
+  [/\b(gemini|google ai|google one|veo)\b/i, HD_ICON("google-gemini")],
+  [/\b(claude|anthropic)\b/i, HD_ICON("claude-ai")],
+  [/\bspotify\b/i, HD_ICON("spotify")],
+  [/\bnetflix\b/i, HD_ICON("netflix")],
+  [/\bcanva\b/i, HD_ICON("canva")],
+  [/\b(adobe|photoshop|creative cloud|premiere|lightroom|illustrator)\b/i, HD_ICON("adobe")],
+  [/\b(youtube|yt premium)\b/i, HD_ICON("youtube")],
+  [/\bdiscord\b/i, HD_ICON("discord")],
+  [/\b(telegram|tg premium)\b/i, HD_ICON("telegram")],
+  [/\bnotion\b/i, HD_ICON("notion")],
+  [/\bgithub\b/i, HD_ICON("github")],
+  [/\bfigma\b/i, HD_ICON("figma")],
+  [/\bsteam\b/i, HD_ICON("steam")],
+  [/\b(office 365|microsoft|windows|copilot|xbox)\b/i, HD_ICON("microsoft")],
+  [/\b(apple|icloud)\b/i, HD_ICON("apple")],
+  [/\bdisney\b/i, HD_ICON("disney-plus")],
+  [/\bnordvpn\b/i, HD_ICON("nordvpn")],
+  [/\bexpressvpn\b/i, HD_ICON("expressvpn")],
+  [/\bsurfshark\b/i, HD_ICON("surfshark")],
+  [/\bproton\b/i, HD_ICON("proton-vpn")],
+  [/\bmullvad\b/i, HD_ICON("mullvad-vpn")],
+  [/\btiktok\b/i, HD_ICON("tiktok")],
+  [/\bfacebook\b/i, HD_ICON("facebook")],
+  [/\binstagram\b/i, HD_ICON("instagram")],
+  [/\bzoom\b/i, HD_ICON("zoom")],
+  [/\bduolingo\b/i, HD_ICON("duolingo")],
+  [/\blinkedin\b/i, HD_ICON("linkedin")],
+  [/\bcrunchyroll\b/i, HD_ICON("crunchyroll")],
+  [/\bperplexity\b/i, HD_ICON("perplexity")],
+  [/\bmidjourney\b/i, HD_ICON("midjourney")],
+  [/\b(twitter|x premium)\b/i, HD_ICON("twitter")],
+  [/\btwitch\b/i, HD_ICON("twitch")],
+  [/\bdropbox\b/i, HD_ICON("dropbox")],
+  [/\bcapcut\b/i, FAV_ICON("capcut.com")],
+  [/\bcursor\b/i, FAV_ICON("cursor.com")],
+  [/\bgrammarly\b/i, FAV_ICON("grammarly.com")],
+  [/\b(elevenlabs|11\s*labs)\b/i, FAV_ICON("elevenlabs.io")],
+  [/\b(grok|xai)\b/i, FAV_ICON("x.ai")],
+  [/\b(prime video|amazon prime)\b/i, FAV_ICON("primevideo.com")],
+  [/\b(hbo|max)\b/i, FAV_ICON("max.com")],
+  [/\b(hma|hidemyass)\b/i, FAV_ICON("hidemyass.com")],
+  [/\bwindscribe\b/i, FAV_ICON("windscribe.com")],
+  [/\bsuno\b/i, FAV_ICON("suno.com")],
+  [/\brunway\b/i, FAV_ICON("runwayml.com")],
+  [/\bkling\b/i, FAV_ICON("klingai.com")],
+  [/\bpoe\b/i, FAV_ICON("poe.com")],
+  [/\bquillbot\b/i, FAV_ICON("quillbot.com")],
+  [/\bpicsart\b/i, FAV_ICON("picsart.com")],
+  [/\btradingview\b/i, FAV_ICON("tradingview.com")],
+  [/\bchess\b/i, FAV_ICON("chess.com")],
+  [/\bgoogle\b/i, HD_ICON("google")]
 ];
 function getOfficialBrandPhotoUrl(name, category) {
   const hay = `${name} ${category || ""}`;
-  for (const [re, domain] of BRAND_DOMAINS) {
-    if (re.test(hay)) {
-      return `https://www.google.com/s2/favicons?domain=${domain}&sz=256`;
-    }
+  for (const [re, url] of BRAND_PHOTO_MAP) {
+    if (re.test(hay)) return url;
   }
   return null;
 }
+var WARRANTY_LINE_RE = /(?:^|\n)[^\n]{0,12}?(?:warranty(?:\s*hold)?|bảo\s*hành|гарантия)\s*[:\-]\s*([^\n]{2,60})/i;
 function extractSupplierWarranty(it, name, description) {
   const explicit = pickStr(it, [
     "warranty",
@@ -340,7 +361,7 @@ function extractSupplierWarranty(it, name, description) {
   ]);
   if (explicit) return explicit;
   const durRe = /\b(full\s+warranty|lifetime\s+warranty|\d+\s*(?:days?|months?|years?|hours?|hrs?|h|d|m|y)\s*(?:full\s+)?warranty|warranty\s*(?:for\s*)?\d+\s*(?:days?|months?|years?|hours?|hrs?|h|d|m|y))\b/i;
-  const lineMatch = description.match(/(?:^|\n)[^\n]{0,12}?warranty(?:\s*hold)?\s*[:\-]\s*([^\n]{2,55})/i);
+  const lineMatch = description.match(WARRANTY_LINE_RE);
   if (lineMatch) {
     const val = lineMatch[1].replace(/[\s.,;]+$/, "").trim();
     if (val) return val;
@@ -353,6 +374,17 @@ function extractSupplierWarranty(it, name, description) {
   if (descDur) return descDur[1].trim();
   if (/\b(?:no\s+warranty|without\s+warranty)\b/i.test(description)) return "No Warranty";
   return "";
+}
+function cleanDescriptionForDisplay(description, hasTopWarranty) {
+  if (!description) return "";
+  let cleaned = description.trim();
+  if (hasTopWarranty) {
+    cleaned = cleaned.replace(
+      /(?:^|\n)[^\n]{0,10}?(?:warranty(?:\s*hold)?|bảo\s*hành|гарантия)\s*[:\-][^\n]*/gi,
+      ""
+    );
+  }
+  return cleaned.replace(/\n{3,}/g, "\n\n").trim();
 }
 var DOCS_URL_RE = /\/(swagger|docs|redoc|api-docs|documentation|wiki|readme|guide|help)(\/|$|\?)/i;
 var IGNORE_HOST_RE = /(^|\.)(t\.me|telegram\.me|telegram\.org|youtube\.com|youtu\.be|facebook\.com|instagram\.com|tiktok\.com)$/i;
@@ -980,12 +1012,14 @@ async function syncSupplierSource(env, source, docsUrl) {
       source.fx_rate,
       source.profit_mmk
     );
-    const stock = Math.max(
+    const statusStr = pickStr(it, ["status", "availability_status", "stock_status"]).toLowerCase();
+    const boolOut = it.in_stock === false || it.inStock === false || it.available === false || it.availability_available === false || it.out_of_stock === true || it.outOfStock === true || ["out_of_stock", "out-of-stock", "sold_out", "soldout", "unavailable", "inactive", "disabled"].includes(statusStr);
+    const stock = boolOut ? 0 : Math.max(
       0,
       Math.floor(
         pickNum(
           it,
-          ["availability_available", "availableStock", "stockCount", "stock", "qty", "quantity", "available", "in_stock", "inStock"],
+          ["availability_available", "availableStock", "stockCount", "stock", "qty", "quantity", "available", "count", "remaining"],
           99
         )
       )
@@ -995,7 +1029,7 @@ async function syncSupplierSource(env, source, docsUrl) {
     const description = pickStr(it, ["description", "desc", "details", "short_description", "info"]);
     const usageGuide = pickStr(it, ["usage_guide", "instructions", "guide", "how_to_use", "note", "tutorial"]);
     const warranty = extractSupplierWarranty(it, name, description);
-    const isActive = stock > 0 ? 1 : 0;
+    const isActive = stock > 0 && rawPrice > 0 ? 1 : 0;
     const prev = existingMap.get(extId);
     if (prev) existingMap.delete(extId);
     if (!prev) {
@@ -1272,11 +1306,15 @@ async function showProductDetail(env, chatId, productId, editMsgId) {
   const resolvedWarranty = extracted || (p.warranty && p.warranty !== "24H Warranty" && p.warranty !== "No Warranty" ? p.warranty : "");
   const warrantyLine = resolvedWarranty ? `
 Warranty: ${escHtml(resolvedWarranty)}` : "";
-  const text = `<b>${escHtml(p.name)}</b>
+  const cleanDesc = cleanDescriptionForDisplay(p.description || "", Boolean(resolvedWarranty));
+  const headerPart = `<b>${escHtml(p.name)}</b>
 Price: <b>${fmtMmk(p.price)}</b>
-Stock: <b>${p.stock}</b>` + warrantyLine + (p.description ? `
+Stock: <b>${p.stock}</b>` + warrantyLine;
+  const maxDescChars = Math.max(120, 960 - headerPart.length);
+  const safeDesc = cleanDesc.length > maxDescChars ? `${cleanDesc.slice(0, maxDescChars - 3).trim()}...` : cleanDesc;
+  const text = headerPart + (safeDesc ? `
 
-${escHtml(p.description)}` : "");
+${escHtml(safeDesc)}` : "");
   const buttons = [
     [{ text: "Buy Now", callback_data: `buy:qty:${p.id}`, style: "success" }],
     [
