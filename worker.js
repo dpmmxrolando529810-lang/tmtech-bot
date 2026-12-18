@@ -49,6 +49,7 @@ async function editMessageText(env, chatId, messageId, text, replyMarkup) {
   });
   if (!res.ok) {
     if (res.description?.includes("there is no text in the message")) {
+      void deleteMessage(env, chatId, messageId);
       const sent = await sendMessage(env, chatId, text, replyMarkup);
       return sent.ok;
     }
@@ -97,6 +98,9 @@ async function setWebhook(env, webhookUrl, secretToken) {
   });
   return { ok: res.ok, description: res.description };
 }
+async function deleteMessage(env, chatId, messageId) {
+  await tgCall(env, "deleteMessage", { chat_id: chatId, message_id: messageId });
+}
 
 // src/db.ts
 var settingsCache = null;
@@ -111,7 +115,7 @@ async function getActiveProducts(env, forceFresh = false) {
     return productsCache.data;
   }
   const rows = await env.DB.prepare(
-    "SELECT * FROM bot_products WHERE active = 1 ORDER BY category ASC, price ASC"
+    "SELECT * FROM bot_products WHERE active = 1 AND stock > 0 ORDER BY category ASC, price ASC"
   ).all();
   productsCache = { data: rows.results, exp: now + 6e4 };
   return rows.results;
@@ -230,6 +234,868 @@ async function runCleanupCron(env) {
   await env.DB.prepare(
     "UPDATE bot_orders SET status = 'cancelled', updated_at = ? WHERE status = 'pending_payment' AND created_at < ?"
   ).bind(now, now - 1800).run();
+}
+
+// src/supplier.ts
+var BRAND_RULES = [
+  ["ChatGPT", /\b(chatgpt|gpt|openai)\b/i],
+  ["Gemini", /\b(gemini|google ai|google one)\b/i],
+  ["Claude", /\b(claude|anthropic)\b/i],
+  ["CapCut", /\bcapcut\b/i],
+  ["Canva", /\bcanva\b/i],
+  ["VPN", /\b(vpn|nordvpn|expressvpn|surfshark|outline|v2ray|warp|mullvad)\b/i],
+  ["Netflix", /\bnetflix\b/i],
+  ["Spotify", /\bspotify\b/i],
+  ["YouTube", /\b(youtube|yt premium)\b/i],
+  ["Adobe", /\b(adobe|photoshop|creative cloud|premiere)\b/i],
+  ["Midjourney", /\bmidjourney\b/i],
+  ["ElevenLabs", /\b(elevenlabs|11\s*labs)\b/i],
+  ["Cursor", /\bcursor\b/i],
+  ["Perplexity", /\bperplexity\b/i],
+  ["Notion", /\bnotion\b/i],
+  ["Telegram", /\b(telegram|tg premium)\b/i],
+  ["Microsoft", /\b(office 365|microsoft 365|windows|copilot)\b/i]
+];
+function detectBrandCategory(name, rawCategory) {
+  const hay = `${rawCategory ?? ""} ${name}`;
+  for (const [brand, re] of BRAND_RULES) {
+    if (re.test(hay)) return brand;
+  }
+  const clean = (rawCategory ?? "").trim();
+  if (clean && clean.length <= 24) return clean;
+  return "Other";
+}
+function calcMmkPrice(usd, fxRate, profitMmk) {
+  const raw = usd * fxRate + profitMmk;
+  return Math.max(1e3, Math.ceil(raw / 1e3) * 1e3);
+}
+var BRAND_DOMAINS = [
+  [/\b(chatgpt|openai|gpt|sora)\b/i, "chatgpt.com"],
+  [/\b(gemini|google ai|google one|veo)\b/i, "gemini.google.com"],
+  [/\b(claude|anthropic)\b/i, "claude.ai"],
+  [/\bcapcut\b/i, "capcut.com"],
+  [/\bcanva\b/i, "canva.com"],
+  [/\bnetflix\b/i, "netflix.com"],
+  [/\bspotify\b/i, "spotify.com"],
+  [/\b(youtube|yt premium)\b/i, "youtube.com"],
+  [/\b(adobe|photoshop|creative cloud|premiere|lightroom|illustrator)\b/i, "adobe.com"],
+  [/\bmidjourney\b/i, "midjourney.com"],
+  [/\b(elevenlabs|11\s*labs)\b/i, "elevenlabs.io"],
+  [/\bcursor\b/i, "cursor.com"],
+  [/\bperplexity\b/i, "perplexity.ai"],
+  [/\bnotion\b/i, "notion.so"],
+  [/\b(telegram|tg premium)\b/i, "telegram.org"],
+  [/\b(office 365|microsoft|windows|copilot|xbox)\b/i, "microsoft.com"],
+  [/\bnordvpn\b/i, "nordvpn.com"],
+  [/\bexpressvpn\b/i, "expressvpn.com"],
+  [/\bsurfshark\b/i, "surfshark.com"],
+  [/\b(hma|hidemyass)\b/i, "hidemyass.com"],
+  [/\bwindscribe\b/i, "windscribe.com"],
+  [/\bmullvad\b/i, "mullvad.net"],
+  [/\bproton\b/i, "proton.me"],
+  [/\bdisney\b/i, "disneyplus.com"],
+  [/\b(prime video|amazon prime)\b/i, "primevideo.com"],
+  [/\b(hbo|max)\b/i, "max.com"],
+  [/\bcrunchyroll\b/i, "crunchyroll.com"],
+  [/\b(apple|icloud)\b/i, "apple.com"],
+  [/\bdiscord\b/i, "discord.com"],
+  [/\bsteam\b/i, "steampowered.com"],
+  [/\btiktok\b/i, "tiktok.com"],
+  [/\bfacebook\b/i, "facebook.com"],
+  [/\binstagram\b/i, "instagram.com"],
+  [/\b(grok|xai)\b/i, "x.ai"],
+  [/\b(twitter|x premium)\b/i, "x.com"],
+  [/\bzoom\b/i, "zoom.us"],
+  [/\bduolingo\b/i, "duolingo.com"],
+  [/\bgrammarly\b/i, "grammarly.com"],
+  [/\blinkedin\b/i, "linkedin.com"],
+  [/\bfigma\b/i, "figma.com"],
+  [/\bgithub\b/i, "github.com"],
+  [/\bsuno\b/i, "suno.com"],
+  [/\brunway\b/i, "runwayml.com"],
+  [/\bkling\b/i, "klingai.com"],
+  [/\bpoe\b/i, "poe.com"],
+  [/\bquillbot\b/i, "quillbot.com"],
+  [/\bpicsart\b/i, "picsart.com"],
+  [/\btradingview\b/i, "tradingview.com"],
+  [/\bchess\b/i, "chess.com"],
+  [/\bgoogle\b/i, "google.com"]
+];
+function getOfficialBrandPhotoUrl(name, category) {
+  const hay = `${name} ${category || ""}`;
+  for (const [re, domain] of BRAND_DOMAINS) {
+    if (re.test(hay)) {
+      return `https://www.google.com/s2/favicons?domain=${domain}&sz=256`;
+    }
+  }
+  return null;
+}
+function extractSupplierWarranty(it, name, description) {
+  const explicit = pickStr(it, [
+    "warranty",
+    "warranty_hold",
+    "warrantyHold",
+    "warranty_text",
+    "guarantee"
+  ]);
+  if (explicit) return explicit;
+  const combined = `${description}
+${name}`;
+  const holdMatch = combined.match(/warranty\s*hold\s*[:\-]?\s*([^\n.;,]{2,40})/i);
+  if (holdMatch) return holdMatch[1].trim();
+  const noWar = combined.match(/\b(no\s+warranty|without\s+warranty|no\s+replacement)\b/i);
+  if (noWar) return "No Warranty";
+  const fullWar = combined.match(/\b(full\s+warranty|\d+\s*(?:days?|months?|hours?|h|d|m)\s*(?:full\s+)?warranty|warranty\s*(?:for\s*)?\d+\s*(?:days?|months?|hours?|h|d|m))\b/i);
+  if (fullWar) return fullWar[1].trim();
+  const fwTag = name.match(/\bFW\b/);
+  if (fwTag) return "Full Warranty";
+  return "";
+}
+var DOCS_URL_RE = /\/(swagger|docs|redoc|api-docs|documentation|wiki|readme|guide|help)(\/|$|\?)/i;
+var IGNORE_HOST_RE = /(^|\.)(t\.me|telegram\.me|telegram\.org|youtube\.com|youtu\.be|facebook\.com|instagram\.com|tiktok\.com)$/i;
+function isDocsOrSocialUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (IGNORE_HOST_RE.test(u.hostname)) return true;
+    return DOCS_URL_RE.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+function cleanShopName(raw) {
+  const s = raw.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "").replace(/\s*[-–—|·•]+\s*(account|social|bot|official|shop|store).*$/i, "").replace(/\s+/g, " ").trim();
+  return s.slice(0, 32) || raw.trim().slice(0, 32);
+}
+function extractForwardName(msg) {
+  if (!msg) return "";
+  const fo = msg.forward_origin;
+  if (fo) {
+    if (fo.sender_user) {
+      const full = [fo.sender_user.first_name, fo.sender_user.last_name].filter(Boolean).join(" ").trim();
+      if (full) return cleanShopName(full);
+      if (fo.sender_user.username) return cleanShopName(fo.sender_user.username);
+    }
+    if (fo.chat?.title) return cleanShopName(fo.chat.title);
+    if (fo.sender_chat?.title) return cleanShopName(fo.sender_chat.title);
+    if (fo.sender_user_name) return cleanShopName(fo.sender_user_name);
+  }
+  if (msg.forward_from) {
+    const full = [msg.forward_from.first_name, msg.forward_from.last_name].filter(Boolean).join(" ").trim();
+    if (full) return cleanShopName(full);
+    if (msg.forward_from.username) return cleanShopName(msg.forward_from.username);
+  }
+  if (msg.forward_from_chat?.title) return cleanShopName(msg.forward_from_chat.title);
+  if (msg.forward_sender_name) return cleanShopName(msg.forward_sender_name);
+  return "";
+}
+function isForwardedMessage(msg) {
+  return Boolean(
+    msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name
+  );
+}
+function extractAllTextWithLinks(msg) {
+  const base = (msg.text || msg.caption || "").trim();
+  const entities = [...msg.entities || [], ...msg.caption_entities || []];
+  const hiddenUrls = [];
+  for (const e of entities) {
+    if (e.url && !base.includes(e.url)) hiddenUrls.push(e.url);
+  }
+  return hiddenUrls.length ? `${base}
+${hiddenUrls.join("\n")}` : base;
+}
+function isLikelySupplierForward(msg) {
+  if (!isForwardedMessage(msg)) return false;
+  const text = extractAllTextWithLinks(msg);
+  if (text.length < 12) return false;
+  if (/\b(psk_|tgb_)[A-Za-z0-9_\-]{8,}/i.test(text)) return true;
+  const hasApiWord = /\b(api[\s_-]?key|api[\s_-]?link|api[\s_-]?token|api[\s_-]?url|swagger|openapi|bearer|x-api-key|endpoint)\b/i.test(text);
+  const hasUrlOrPath = /https?:\/\/[^\s]+|GET\s+\/[a-z0-9_/-]+/i.test(text);
+  return hasApiWord && hasUrlOrPath;
+}
+function extractUrls(text) {
+  const matches = text.match(/https?:\/\/[^\s<>"'`)\]}]+/g) || [];
+  const clean = matches.map((u) => u.replace(/[),.;:!\]}>]+$/, ""));
+  return [...new Set(clean)];
+}
+function extractProductsPathFromText(text) {
+  const getMatches = [...text.matchAll(/\bGET\s+(\/[A-Za-z0-9_\-./]+)/gi)].map((m) => m[1]);
+  const preferredGet = getMatches.find(
+    (p) => /(product|item|service|catalog|stock|good|package|plan|list)/i.test(p)
+  );
+  if (preferredGet) return preferredGet;
+  if (getMatches.length) return getMatches[0];
+  const pathMatch = text.match(
+    /(?:^|[\s`"'(-])(\/(?:api\/)?(?:v\d+\/)?[A-Za-z0-9_\-/]*(?:products|items|services|catalog|goods|packages|list)[A-Za-z0-9_\-/]*)/i
+  );
+  return pathMatch ? pathMatch[1] : null;
+}
+function extractApiKeyFromText(text, urls) {
+  const known = text.match(/\b((?:psk|tgb|sk|pk|ak|api|key|tok)_[A-Za-z0-9_\-]{10,200})\b/i);
+  if (known) return known[1];
+  let stripped = text;
+  for (const u of urls) stripped = stripped.split(u).join(" ");
+  stripped = stripped.replace(/\b(?:GET|POST|PUT|DELETE)\s+\/[A-Za-z0-9_\-./]+/gi, " ");
+  const labeled = stripped.match(
+    /(?:your\s+)?(?:api[\s_-]?key|api[\s_-]?token|access[\s_-]?token|auth[\s_-]?token|secret[\s_-]?key|bearer|token|key)\s*(?:is)?\s*[:=\n]+\s*["'`]?([A-Za-z0-9_\-.:]{12,240})["'`]?/i
+  );
+  if (labeled && !/^(https?|true|false|null|none|your|tap|copy|full|list)$/i.test(labeled[1])) {
+    return labeled[1];
+  }
+  const tokens = stripped.match(/\b[A-Za-z0-9_\-]{20,240}\b/g) || [];
+  const goodToken = tokens.find((t) => /[0-9]/.test(t) && /[a-zA-Z]/.test(t));
+  if (goodToken) return goodToken;
+  const hexToken = tokens.find((t) => /^[a-f0-9]{24,}$/i.test(t));
+  return hexToken || "";
+}
+function hostDisplayName(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    const h = u.hostname.replace(/^(www|api)\./i, "").split(".")[0] || "Supplier";
+    return h.charAt(0).toUpperCase() + h.slice(1);
+  } catch {
+    return "Supplier";
+  }
+}
+function parseSupplierInput(raw, forwardName = "") {
+  const text = raw.trim();
+  if (!text) return null;
+  if (text.includes("|") && !text.includes("\n")) {
+    const parts = text.split("|").map((s) => s.trim());
+    if (parts.length >= 2 && parts[1].startsWith("http")) {
+      return {
+        name: parts[0] || forwardName || hostDisplayName(parts[1]),
+        baseUrl: parts[1],
+        apiKey: parts[2] || "",
+        authHeader: "AUTO"
+      };
+    }
+  }
+  const urls = extractUrls(text);
+  const nonSocialUrls = urls.filter((u) => {
+    try {
+      return !IGNORE_HOST_RE.test(new URL(u).hostname);
+    } catch {
+      return false;
+    }
+  });
+  const docsUrl = nonSocialUrls.find((u) => isDocsOrSocialUrl(u));
+  const apiUrl = nonSocialUrls.find((u) => !isDocsOrSocialUrl(u));
+  const relPath = extractProductsPathFromText(text);
+  const apiKey = extractApiKeyFromText(text, urls);
+  if (/^psk_/i.test(apiKey)) {
+    let baseUrl = "https://api.prodseller.com/v1/products";
+    if (apiUrl) {
+      try {
+        const u = new URL(apiUrl);
+        baseUrl = u.pathname && u.pathname !== "/" ? apiUrl : `${u.origin}/v1/products`;
+      } catch {
+      }
+    } else if (docsUrl && relPath) {
+      try {
+        baseUrl = `${new URL(docsUrl).origin}${relPath}`;
+      } catch {
+      }
+    }
+    return {
+      name: forwardName || "ProdSeller",
+      baseUrl,
+      apiKey,
+      authHeader: "X-API-Key",
+      docsUrl
+    };
+  }
+  if (/^tgb_/i.test(apiKey)) {
+    let baseUrl = "https://canboso.com/api/v2/telegram-buyer/products";
+    const refUrl = apiUrl || docsUrl;
+    if (refUrl) {
+      try {
+        const u = new URL(refUrl);
+        if (relPath) {
+          baseUrl = `${u.origin}${relPath}`;
+        } else if (apiUrl && u.pathname && u.pathname !== "/") {
+          baseUrl = apiUrl;
+        } else {
+          baseUrl = `${u.origin}/api/v2/telegram-buyer/products`;
+        }
+      } catch {
+      }
+    }
+    return {
+      name: forwardName || "Canboso",
+      baseUrl,
+      apiKey,
+      authHeader: "QUERY:key",
+      docsUrl
+    };
+  }
+  const primaryUrl = apiUrl || docsUrl;
+  if (primaryUrl) {
+    let finalUrl = primaryUrl;
+    let authHeader = "AUTO";
+    try {
+      const u = new URL(primaryUrl);
+      if (isDocsOrSocialUrl(primaryUrl)) {
+        finalUrl = relPath ? `${u.origin}${relPath}` : `${u.origin}/api/v1/products`;
+      } else if ((u.pathname === "/" || !u.pathname) && relPath) {
+        finalUrl = `${u.origin}${relPath}`;
+      }
+      if (u.hostname.includes("prodseller.com")) {
+        if (u.pathname === "/" || !u.pathname) finalUrl = `${u.origin}/v1/products`;
+        authHeader = "X-API-Key";
+      } else if (u.hostname.includes("canboso.com")) {
+        if (u.pathname === "/" || !u.pathname || isDocsOrSocialUrl(primaryUrl)) {
+          finalUrl = `${u.origin}/api/v2/telegram-buyer/products`;
+        }
+        authHeader = "QUERY:key";
+      }
+    } catch {
+    }
+    return {
+      name: forwardName || hostDisplayName(primaryUrl),
+      baseUrl: finalUrl,
+      apiKey,
+      authHeader,
+      docsUrl
+    };
+  }
+  return null;
+}
+async function aiParseSupplierMessage(env, rawText, forwardName) {
+  if (!env.AI) return null;
+  try {
+    const res = await env.AI.run("@cf/meta/llama-3.1-8b-instruct-fast", {
+      messages: [
+        {
+          role: "system",
+          content: 'Extract supplier API connection info from a forwarded Telegram message. Return ONLY valid JSON with keys: name, base_url, products_path, api_key, auth_hint (auth_hint one of: "AUTO", "X-API-Key", "Bearer", "QUERY:key", "QUERY:api_key", "POST_SMM"). Never put a /swagger or /docs URL as base_url if a real products endpoint path is listed; combine origin + products_path into base_url. If no URL is found, return {}.'
+        },
+        { role: "user", content: rawText.slice(0, 2e3) }
+      ],
+      max_tokens: 220
+    });
+    const out = (res?.response || "").trim();
+    const jsonMatch = out.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return null;
+    const obj = JSON.parse(jsonMatch[0]);
+    let baseUrl = (obj.base_url || "").trim();
+    const pPath = (obj.products_path || "").trim();
+    if (!baseUrl.startsWith("http")) return null;
+    if (pPath && pPath.startsWith("/") && isDocsOrSocialUrl(baseUrl)) {
+      baseUrl = `${new URL(baseUrl).origin}${pPath}`;
+    }
+    return {
+      name: forwardName || (obj.name || "").trim() || hostDisplayName(baseUrl),
+      baseUrl,
+      apiKey: (obj.api_key || "").trim(),
+      authHeader: (obj.auth_hint || "AUTO").trim()
+    };
+  } catch {
+    return null;
+  }
+}
+async function parseSupplierInputSmart(env, msg) {
+  const fullText = extractAllTextWithLinks(msg);
+  const forwardName = extractForwardName(msg);
+  const direct = parseSupplierInput(fullText, forwardName);
+  if (direct && direct.baseUrl) return direct;
+  return await aiParseSupplierMessage(env, fullText, forwardName);
+}
+async function discoverFromSwagger(origin, docsUrl) {
+  const specCandidates = [];
+  if (docsUrl) {
+    const trimmed = docsUrl.replace(/\/+$/, "");
+    specCandidates.push(
+      `${trimmed}/swagger-ui-init.js`,
+      `${trimmed}-json`,
+      `${trimmed}.json`
+    );
+  }
+  specCandidates.push(
+    `${origin}/api/swagger/swagger-ui-init.js`,
+    `${origin}/swagger.json`,
+    `${origin}/openapi.json`,
+    `${origin}/api/openapi.json`,
+    `${origin}/api/swagger.json`,
+    `${origin}/v3/api-docs`
+  );
+  for (const specUrl of [...new Set(specCandidates)].slice(0, 5)) {
+    try {
+      const res = await fetch(specUrl, {
+        headers: { Accept: "application/json, text/javascript, */*", "User-Agent": "TM-Tech-Bot/2.0" },
+        signal: AbortSignal.timeout(6e3)
+      });
+      if (!res.ok) continue;
+      const body = await res.text();
+      if (!body || body.length < 30) continue;
+      const pathMatches = [
+        ...body.matchAll(/"(\/[A-Za-z0-9_\-./]*(?:product|item|service|catalog|good|stock)[A-Za-z0-9_\-./]*)"\s*:\s*\{/gi)
+      ].map((m) => m[1]);
+      const chosen = pathMatches.find((p) => !p.includes("{")) || pathMatches[0];
+      if (!chosen) continue;
+      let authHeader;
+      const idx = body.indexOf(`"${chosen}"`);
+      const snippet = idx >= 0 ? body.slice(idx, idx + 900) : "";
+      const qParam = snippet.match(/"in"\s*:\s*"query"[\s\S]{0,120}"name"\s*:\s*"([^"]+)"/i);
+      const hParam = snippet.match(/"in"\s*:\s*"header"[\s\S]{0,120}"name"\s*:\s*"([^"]+)"/i);
+      if (qParam) authHeader = `QUERY:${qParam[1]}`;
+      else if (hParam) authHeader = hParam[1];
+      return { url: `${origin}${chosen}`, authHeader };
+    } catch {
+    }
+  }
+  return null;
+}
+function flattenItem(item) {
+  const flat = { ...item };
+  for (const [k, v] of Object.entries(item)) {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      for (const [sk, sv] of Object.entries(v)) {
+        if (sv === null || typeof sv !== "object") {
+          flat[`${k}_${sk}`] = sv;
+        }
+      }
+    }
+  }
+  return flat;
+}
+function pickStr(obj, keys) {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+    if (typeof v === "number") return String(v);
+  }
+  return "";
+}
+function pickNum(obj, keys, fallback) {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string") {
+      const n = Number(v.replace(/[^0-9.-]/g, ""));
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return fallback;
+}
+function extractItems(payload) {
+  if (Array.isArray(payload)) {
+    return payload.filter((x) => Boolean(x && typeof x === "object"));
+  }
+  if (payload && typeof payload === "object") {
+    const obj = payload;
+    if (Array.isArray(obj.categories)) {
+      const merged = [];
+      for (const cat of obj.categories) {
+        if (cat && typeof cat === "object") {
+          const cObj = cat;
+          const catName = pickStr(cObj, ["name", "title", "category"]);
+          const nested = extractItems(cObj.products || cObj.items || cObj.services || cObj.list);
+          for (const item of nested) {
+            merged.push({ ...item, _parent_category: catName });
+          }
+        }
+      }
+      if (merged.length) return merged;
+    }
+    for (const k of ["products", "data", "items", "services", "results", "result", "list", "catalog", "goods"]) {
+      const v = obj[k];
+      if (Array.isArray(v)) {
+        return v.filter((x) => Boolean(x && typeof x === "object"));
+      }
+      if (v && typeof v === "object") {
+        const nested = extractItems(v);
+        if (nested.length) return nested;
+      }
+    }
+  }
+  return [];
+}
+function detectRootCurrency(payload) {
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const o = payload;
+    return pickStr(o, ["walletCurrency", "currency", "currency_code"]).toUpperCase();
+  }
+  return "";
+}
+function convertToUsdOrMmk(rawPrice, currency, fxRate, profitMmk) {
+  const cur = currency.toUpperCase();
+  if (cur === "MMK" || cur === "KYAT" || cur === "KS") {
+    const costMmk2 = Math.round(rawPrice);
+    const sellPrice = Math.max(1e3, Math.ceil((costMmk2 + profitMmk) / 1e3) * 1e3);
+    return { costMmk: costMmk2, sellPrice, usdRef: null };
+  }
+  let usd = null;
+  if (cur === "USD" || cur === "USDT" || cur === "$") {
+    usd = rawPrice;
+  } else if (cur === "VND") {
+    usd = Number((rawPrice / 25500).toFixed(4));
+  } else if (cur === "RUB") {
+    usd = Number((rawPrice / 95).toFixed(4));
+  } else if (cur === "THB") {
+    usd = Number((rawPrice / 34).toFixed(4));
+  } else if (rawPrice > 0) {
+    usd = rawPrice;
+  }
+  if (usd !== null) {
+    return {
+      costMmk: Math.round(usd * fxRate),
+      sellPrice: calcMmkPrice(usd, fxRate, profitMmk),
+      usdRef: usd
+    };
+  }
+  const costMmk = Math.round(rawPrice);
+  return {
+    costMmk,
+    sellPrice: Math.max(1e3, Math.ceil((costMmk + profitMmk) / 1e3) * 1e3),
+    usdRef: null
+  };
+}
+function buildAuthAttempts(baseUrl, apiKey, authHint) {
+  const baseHeaders = {
+    Accept: "application/json",
+    "User-Agent": "TM-Tech-Bot/2.0"
+  };
+  if (!apiKey) {
+    return [{ url: baseUrl, headers: baseHeaders, authTag: "NONE" }];
+  }
+  const sep = baseUrl.includes("?") ? "&" : "?";
+  const all = [];
+  const pushUnique = (att) => {
+    if (!all.some((x) => x.authTag === att.authTag)) all.push(att);
+  };
+  if (authHint.startsWith("QUERY:")) {
+    const qk = authHint.slice(6) || "key";
+    pushUnique({
+      url: `${baseUrl}${sep}${qk}=${encodeURIComponent(apiKey)}`,
+      headers: baseHeaders,
+      authTag: `QUERY:${qk}`
+    });
+  } else if (authHint === "Bearer") {
+    pushUnique({
+      url: baseUrl,
+      headers: { ...baseHeaders, Authorization: `Bearer ${apiKey}` },
+      authTag: "Bearer"
+    });
+  } else if (authHint === "POST_SMM") {
+    pushUnique({
+      url: baseUrl,
+      method: "POST",
+      headers: { ...baseHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+      body: `key=${encodeURIComponent(apiKey)}&action=services`,
+      authTag: "POST_SMM"
+    });
+  } else if (authHint && authHint !== "AUTO" && authHint !== "NONE") {
+    pushUnique({
+      url: baseUrl,
+      headers: { ...baseHeaders, [authHint]: apiKey },
+      authTag: authHint
+    });
+  }
+  pushUnique({ url: baseUrl, headers: { ...baseHeaders, "X-API-Key": apiKey }, authTag: "X-API-Key" });
+  pushUnique({
+    url: baseUrl,
+    headers: { ...baseHeaders, Authorization: `Bearer ${apiKey}` },
+    authTag: "Bearer"
+  });
+  pushUnique({
+    url: `${baseUrl}${sep}key=${encodeURIComponent(apiKey)}`,
+    headers: baseHeaders,
+    authTag: "QUERY:key"
+  });
+  pushUnique({
+    url: `${baseUrl}${sep}api_key=${encodeURIComponent(apiKey)}`,
+    headers: baseHeaders,
+    authTag: "QUERY:api_key"
+  });
+  pushUnique({
+    url: `${baseUrl}${sep}token=${encodeURIComponent(apiKey)}`,
+    headers: baseHeaders,
+    authTag: "QUERY:token"
+  });
+  pushUnique({
+    url: baseUrl,
+    method: "POST",
+    headers: { ...baseHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+    body: `key=${encodeURIComponent(apiKey)}&action=services`,
+    authTag: "POST_SMM"
+  });
+  return all;
+}
+async function tryFetchJsonFromUrl(baseUrl, apiKey, authHint, budget, maxAttempts = 4) {
+  const attempts = buildAuthAttempts(baseUrl, apiKey, authHint).slice(0, maxAttempts);
+  let lastErr = "fetch_failed";
+  for (const att of attempts) {
+    if (budget.left <= 0) {
+      return { ok: false, error: lastErr || "request_limit_reached" };
+    }
+    budget.left--;
+    try {
+      const res = await fetch(att.url, {
+        method: att.method || "GET",
+        headers: att.headers,
+        body: att.body,
+        signal: AbortSignal.timeout(8e3)
+      });
+      const ct = (res.headers.get("content-type") || "").toLowerCase();
+      const rawBody = await res.text();
+      const trimmed = rawBody.trim();
+      if (!res.ok) {
+        let apiMsg = "";
+        if (trimmed.startsWith("{")) {
+          try {
+            const errObj = JSON.parse(trimmed);
+            apiMsg = String(errObj.message || errObj.error || "");
+          } catch {
+          }
+        }
+        lastErr = apiMsg ? `HTTP ${res.status}: ${apiMsg}` : `HTTP ${res.status}`;
+        continue;
+      }
+      if (ct.includes("text/html") || trimmed.startsWith("<")) {
+        lastErr = "HTML page (not JSON API)";
+        break;
+      }
+      const parsed = JSON.parse(trimmed);
+      const items = extractItems(parsed);
+      if (items.length > 0) {
+        return { ok: true, data: parsed, resolvedAuth: att.authTag };
+      }
+      if (parsed && typeof parsed === "object" && (parsed.success === true || Array.isArray(parsed.products) || Array.isArray(parsed.data))) {
+        return { ok: true, data: parsed, resolvedAuth: att.authTag };
+      }
+      lastErr = parsed && typeof parsed === "object" && String(parsed.message || parsed.error || "") || "JSON \u1011\u1032 Product \u1019\u1010\u103D\u1031\u1037\u1015\u102B";
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : "network_error";
+    }
+  }
+  return { ok: false, error: String(lastErr) };
+}
+async function fetchSupplierJson(source, docsUrl) {
+  const budget = { left: 14 };
+  const urlsToTry = [];
+  const addUrl = (u) => {
+    if (u && !urlsToTry.includes(u)) urlsToTry.push(u);
+  };
+  let origin = "";
+  try {
+    origin = new URL(source.base_url).origin;
+  } catch {
+  }
+  if (!isDocsOrSocialUrl(source.base_url)) {
+    addUrl(source.base_url);
+  }
+  if (source.base_url.includes("api.prodseller.com")) {
+    addUrl("https://prodseller.com/v1/products");
+  } else if (source.base_url.includes("prodseller.com")) {
+    addUrl("https://api.prodseller.com/v1/products");
+  } else if (source.base_url.includes("canboso.com") || /^tgb_/i.test(source.api_key)) {
+    addUrl(`${origin || "https://canboso.com"}/api/v2/telegram-buyer/products`);
+  }
+  const authHint = source.auth_header || "AUTO";
+  let lastErr = "fetch_failed";
+  for (const u of urlsToTry) {
+    const r = await tryFetchJsonFromUrl(u, source.api_key, authHint, budget, 4);
+    if (r.ok) return { ok: true, data: r.data, resolvedUrl: u, resolvedAuth: r.resolvedAuth };
+    lastErr = r.error || lastErr;
+  }
+  if (origin && budget.left >= 4) {
+    budget.left -= 2;
+    const discovered = await discoverFromSwagger(
+      origin,
+      docsUrl || (isDocsOrSocialUrl(source.base_url) ? source.base_url : void 0)
+    );
+    if (discovered && !urlsToTry.includes(discovered.url)) {
+      const r = await tryFetchJsonFromUrl(
+        discovered.url,
+        source.api_key,
+        discovered.authHeader || authHint,
+        budget,
+        2
+      );
+      if (r.ok) {
+        return {
+          ok: true,
+          data: r.data,
+          resolvedUrl: discovered.url,
+          resolvedAuth: r.resolvedAuth
+        };
+      }
+      lastErr = r.error || lastErr;
+    }
+    const commonPaths = [
+      "/v1/products",
+      "/api/v1/products",
+      "/api/v2/products",
+      "/api/products",
+      "/api/v2/telegram-buyer/products"
+    ];
+    for (const p of commonPaths) {
+      if (budget.left <= 0) break;
+      const cand = `${origin}${p}`;
+      if (urlsToTry.includes(cand)) continue;
+      const r = await tryFetchJsonFromUrl(cand, source.api_key, authHint, budget, 2);
+      if (r.ok) return { ok: true, data: r.data, resolvedUrl: cand, resolvedAuth: r.resolvedAuth };
+      lastErr = r.error || lastErr;
+    }
+  }
+  return { ok: false, error: `${lastErr} (${urlsToTry[0] || source.base_url})` };
+}
+async function syncSupplierSource(env, source, docsUrl) {
+  const fetched = await fetchSupplierJson(source, docsUrl);
+  if (!fetched.ok) {
+    return { ok: false, total: 0, created: 0, updated: 0, skipped: 0, error: fetched.error };
+  }
+  const rootCurrency = detectRootCurrency(fetched.data);
+  const items = extractItems(fetched.data).map(flattenItem);
+  if (!items.length) {
+    return { ok: false, total: 0, created: 0, updated: 0, skipped: 0, error: "API \u1001\u103B\u102D\u1010\u103A\u1019\u102D\u1015\u1031\u1019\u101A\u1037\u103A Product 0 \u1001\u102F\u1015\u1032 \u101B\u103E\u102D\u1014\u1031\u1015\u102B\u1010\u101A\u103A" };
+  }
+  const existing = await env.DB.prepare("SELECT * FROM bot_products WHERE source_id = ?").bind(source.id).all();
+  const existingMap = /* @__PURE__ */ new Map();
+  for (const row of existing.results) {
+    if (row.external_id) existingMap.set(row.external_id, row);
+  }
+  const now = nowSec();
+  let created = 0;
+  let updated = 0;
+  let skipped = 0;
+  const stmts = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const extId = pickStr(it, ["productId", "id", "product_id", "service", "sku", "code", "slug"]) || `item_${i + 1}`;
+    const name = pickStr(it, ["name", "title", "productName", "product_name", "service_name", "label"]);
+    if (!name) continue;
+    const rawPrice = pickNum(
+      it,
+      ["price_amount", "price", "unitPrice", "price_usd", "priceUsd", "rate", "amount", "cost", "unit_price"],
+      0
+    );
+    const itemCurrency = pickStr(it, ["price_currency", "currency", "currency_code"]) || rootCurrency;
+    const { costMmk, sellPrice, usdRef } = convertToUsdOrMmk(
+      rawPrice,
+      itemCurrency,
+      source.fx_rate,
+      source.profit_mmk
+    );
+    const stock = Math.max(
+      0,
+      Math.floor(
+        pickNum(
+          it,
+          ["availability_available", "availableStock", "stockCount", "stock", "qty", "quantity", "available", "in_stock", "inStock"],
+          99
+        )
+      )
+    );
+    const rawCat = pickStr(it, ["_parent_category", "category_name", "category", "productType", "group", "brand", "type"]);
+    const category = detectBrandCategory(name, rawCat);
+    const description = pickStr(it, ["description", "desc", "details", "short_description", "info"]);
+    const usageGuide = pickStr(it, ["usage_guide", "instructions", "guide", "how_to_use", "note", "tutorial"]);
+    const warranty = extractSupplierWarranty(it, name, description);
+    const isActive = stock > 0 ? 1 : 0;
+    const prev = existingMap.get(extId);
+    if (prev) existingMap.delete(extId);
+    if (!prev) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO bot_products
+            (source_id, external_id, category, name, price, cost_mmk, source_price_usd, stock, warranty, description, usage_guide, delivery_type, active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dropship', ?, ?, ?)`
+        ).bind(
+          source.id,
+          extId,
+          category,
+          name,
+          sellPrice,
+          costMmk,
+          usdRef,
+          stock,
+          warranty,
+          description,
+          usageGuide,
+          isActive,
+          now,
+          now
+        )
+      );
+      created++;
+    } else {
+      const changed = prev.name !== name || prev.category !== category || prev.price !== sellPrice || prev.cost_mmk !== costMmk || prev.stock !== stock || prev.active !== isActive || prev.warranty !== warranty || prev.description !== description || prev.usage_guide !== usageGuide;
+      if (!changed) {
+        skipped++;
+        continue;
+      }
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE bot_products
+           SET category = ?, name = ?, price = ?, cost_mmk = ?, source_price_usd = ?, stock = ?, active = ?, warranty = ?, description = ?, usage_guide = ?, updated_at = ?
+           WHERE id = ?`
+        ).bind(
+          category,
+          name,
+          sellPrice,
+          costMmk,
+          usdRef,
+          stock,
+          isActive,
+          warranty,
+          description,
+          usageGuide,
+          now,
+          prev.id
+        )
+      );
+      updated++;
+    }
+  }
+  for (const gone of existingMap.values()) {
+    if (gone.active === 1 || gone.stock > 0) {
+      stmts.push(
+        env.DB.prepare("UPDATE bot_products SET stock = 0, active = 0, updated_at = ? WHERE id = ?").bind(
+          now,
+          gone.id
+        )
+      );
+      updated++;
+    }
+  }
+  for (let i = 0; i < stmts.length; i += 50) {
+    await env.DB.batch(stmts.slice(i, i + 50));
+  }
+  await env.DB.prepare(
+    "UPDATE bot_sources SET last_synced_at = ?, base_url = ?, auth_header = ? WHERE id = ?"
+  ).bind(now, fetched.resolvedUrl || source.base_url, fetched.resolvedAuth || source.auth_header, source.id).run();
+  return { ok: true, total: items.length, created, updated, skipped };
+}
+async function repriceAllByFx(env, fxRate, profitMmk) {
+  const rows = await env.DB.prepare(
+    "SELECT id, source_price_usd FROM bot_products WHERE source_price_usd IS NOT NULL AND source_price_usd > 0"
+  ).all();
+  const now = nowSec();
+  const stmts = [];
+  for (const r of rows.results) {
+    const costMmk = Math.round(r.source_price_usd * fxRate);
+    const price = calcMmkPrice(r.source_price_usd, fxRate, profitMmk);
+    stmts.push(
+      env.DB.prepare(
+        "UPDATE bot_products SET price = ?, cost_mmk = ?, updated_at = ? WHERE id = ?"
+      ).bind(price, costMmk, now, r.id)
+    );
+  }
+  for (let i = 0; i < stmts.length; i += 50) {
+    await env.DB.batch(stmts.slice(i, i + 50));
+  }
+  await env.DB.prepare("UPDATE bot_sources SET fx_rate = ?, profit_mmk = ?").bind(fxRate, profitMmk).run();
+  return stmts.length;
+}
+async function syncAllActiveSuppliers(env) {
+  const sources = await env.DB.prepare("SELECT * FROM bot_sources WHERE active = 1").all();
+  for (const s of sources.results) {
+    try {
+      await syncSupplierSource(env, s);
+    } catch {
+    }
+  }
 }
 
 // src/ai.ts
@@ -407,22 +1273,26 @@ async function showProductDetail(env, chatId, productId, editMsgId) {
     });
     return;
   }
-  const deliveryLabel = p.delivery_type === "stock" ? "Instant" : "5\u201315 mins";
+  const warrantyLine = p.warranty ? `
+Warranty: ${escHtml(p.warranty)}` : "";
   const text = `<b>${escHtml(p.name)}</b>
 Price: <b>${fmtMmk(p.price)}</b>
-Stock: <b>${p.stock > 0 ? p.stock : "Out of stock"}</b>
-Warranty: ${escHtml(p.warranty || "24H Warranty")}
-Delivery: ${deliveryLabel}` + (p.description ? `
+Stock: <b>${p.stock}</b>` + warrantyLine + (p.description ? `
 
 ${escHtml(p.description)}` : "");
-  const buttons = [];
-  if (p.stock > 0) {
-    buttons.push([{ text: "Buy Now", callback_data: `buy:qty:${p.id}`, style: "success" }]);
+  const buttons = [
+    [{ text: "Buy Now", callback_data: `buy:qty:${p.id}`, style: "success" }],
+    [
+      { text: "Back", callback_data: `shop:cat:${encodeURIComponent(p.category)}:0` },
+      { text: "Home", callback_data: "home:menu", style: "primary" }
+    ]
+  ];
+  const photoUrl = getOfficialBrandPhotoUrl(p.name, p.category);
+  if (photoUrl) {
+    if (editMsgId) void deleteMessage(env, chatId, editMsgId);
+    const sent = await sendPhoto(env, chatId, photoUrl, text, { inline_keyboard: buttons });
+    if (sent.ok) return;
   }
-  buttons.push([
-    { text: "Back", callback_data: `shop:cat:${encodeURIComponent(p.category)}:0` },
-    { text: "Home", callback_data: "home:menu", style: "primary" }
-  ]);
   if (editMsgId) await editMessageText(env, chatId, editMsgId, text, { inline_keyboard: buttons });
   else await sendMessage(env, chatId, text, { inline_keyboard: buttons });
 }
@@ -1123,758 +1993,6 @@ ${escHtml(text)}`;
   return false;
 }
 
-// src/supplier.ts
-var BRAND_RULES = [
-  ["ChatGPT", /\b(chatgpt|gpt|openai)\b/i],
-  ["Gemini", /\b(gemini|google ai|google one)\b/i],
-  ["Claude", /\b(claude|anthropic)\b/i],
-  ["CapCut", /\bcapcut\b/i],
-  ["Canva", /\bcanva\b/i],
-  ["VPN", /\b(vpn|nordvpn|expressvpn|surfshark|outline|v2ray|warp|mullvad)\b/i],
-  ["Netflix", /\bnetflix\b/i],
-  ["Spotify", /\bspotify\b/i],
-  ["YouTube", /\b(youtube|yt premium)\b/i],
-  ["Adobe", /\b(adobe|photoshop|creative cloud|premiere)\b/i],
-  ["Midjourney", /\bmidjourney\b/i],
-  ["ElevenLabs", /\b(elevenlabs|11\s*labs)\b/i],
-  ["Cursor", /\bcursor\b/i],
-  ["Perplexity", /\bperplexity\b/i],
-  ["Notion", /\bnotion\b/i],
-  ["Telegram", /\b(telegram|tg premium)\b/i],
-  ["Microsoft", /\b(office 365|microsoft 365|windows|copilot)\b/i]
-];
-function detectBrandCategory(name, rawCategory) {
-  const hay = `${rawCategory ?? ""} ${name}`;
-  for (const [brand, re] of BRAND_RULES) {
-    if (re.test(hay)) return brand;
-  }
-  const clean = (rawCategory ?? "").trim();
-  if (clean && clean.length <= 24) return clean;
-  return "Other";
-}
-function calcMmkPrice(usd, fxRate, profitMmk) {
-  const raw = usd * fxRate + profitMmk;
-  return Math.max(1e3, Math.ceil(raw / 1e3) * 1e3);
-}
-var DOCS_URL_RE = /\/(swagger|docs|redoc|api-docs|documentation|wiki|readme|guide|help)(\/|$|\?)/i;
-var IGNORE_HOST_RE = /(^|\.)(t\.me|telegram\.me|telegram\.org|youtube\.com|youtu\.be|facebook\.com|instagram\.com|tiktok\.com)$/i;
-function isDocsOrSocialUrl(urlStr) {
-  try {
-    const u = new URL(urlStr);
-    if (IGNORE_HOST_RE.test(u.hostname)) return true;
-    return DOCS_URL_RE.test(u.pathname);
-  } catch {
-    return false;
-  }
-}
-function cleanShopName(raw) {
-  const s = raw.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "").replace(/\s*[-–—|·•]+\s*(account|social|bot|official|shop|store).*$/i, "").replace(/\s+/g, " ").trim();
-  return s.slice(0, 32) || raw.trim().slice(0, 32);
-}
-function extractForwardName(msg) {
-  if (!msg) return "";
-  const fo = msg.forward_origin;
-  if (fo) {
-    if (fo.sender_user) {
-      const full = [fo.sender_user.first_name, fo.sender_user.last_name].filter(Boolean).join(" ").trim();
-      if (full) return cleanShopName(full);
-      if (fo.sender_user.username) return cleanShopName(fo.sender_user.username);
-    }
-    if (fo.chat?.title) return cleanShopName(fo.chat.title);
-    if (fo.sender_chat?.title) return cleanShopName(fo.sender_chat.title);
-    if (fo.sender_user_name) return cleanShopName(fo.sender_user_name);
-  }
-  if (msg.forward_from) {
-    const full = [msg.forward_from.first_name, msg.forward_from.last_name].filter(Boolean).join(" ").trim();
-    if (full) return cleanShopName(full);
-    if (msg.forward_from.username) return cleanShopName(msg.forward_from.username);
-  }
-  if (msg.forward_from_chat?.title) return cleanShopName(msg.forward_from_chat.title);
-  if (msg.forward_sender_name) return cleanShopName(msg.forward_sender_name);
-  return "";
-}
-function isForwardedMessage(msg) {
-  return Boolean(
-    msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name
-  );
-}
-function extractAllTextWithLinks(msg) {
-  const base = (msg.text || msg.caption || "").trim();
-  const entities = [...msg.entities || [], ...msg.caption_entities || []];
-  const hiddenUrls = [];
-  for (const e of entities) {
-    if (e.url && !base.includes(e.url)) hiddenUrls.push(e.url);
-  }
-  return hiddenUrls.length ? `${base}
-${hiddenUrls.join("\n")}` : base;
-}
-function isLikelySupplierForward(msg) {
-  if (!isForwardedMessage(msg)) return false;
-  const text = extractAllTextWithLinks(msg);
-  if (text.length < 12) return false;
-  if (/\b(psk_|tgb_)[A-Za-z0-9_\-]{8,}/i.test(text)) return true;
-  const hasApiWord = /\b(api[\s_-]?key|api[\s_-]?link|api[\s_-]?token|api[\s_-]?url|swagger|openapi|bearer|x-api-key|endpoint)\b/i.test(text);
-  const hasUrlOrPath = /https?:\/\/[^\s]+|GET\s+\/[a-z0-9_/-]+/i.test(text);
-  return hasApiWord && hasUrlOrPath;
-}
-function extractUrls(text) {
-  const matches = text.match(/https?:\/\/[^\s<>"'`)\]}]+/g) || [];
-  const clean = matches.map((u) => u.replace(/[),.;:!\]}>]+$/, ""));
-  return [...new Set(clean)];
-}
-function extractProductsPathFromText(text) {
-  const getMatches = [...text.matchAll(/\bGET\s+(\/[A-Za-z0-9_\-./]+)/gi)].map((m) => m[1]);
-  const preferredGet = getMatches.find(
-    (p) => /(product|item|service|catalog|stock|good|package|plan|list)/i.test(p)
-  );
-  if (preferredGet) return preferredGet;
-  if (getMatches.length) return getMatches[0];
-  const pathMatch = text.match(
-    /(?:^|[\s`"'(-])(\/(?:api\/)?(?:v\d+\/)?[A-Za-z0-9_\-/]*(?:products|items|services|catalog|goods|packages|list)[A-Za-z0-9_\-/]*)/i
-  );
-  return pathMatch ? pathMatch[1] : null;
-}
-function extractApiKeyFromText(text, urls) {
-  const known = text.match(/\b((?:psk|tgb|sk|pk|ak|api|key|tok)_[A-Za-z0-9_\-]{10,200})\b/i);
-  if (known) return known[1];
-  let stripped = text;
-  for (const u of urls) stripped = stripped.split(u).join(" ");
-  stripped = stripped.replace(/\b(?:GET|POST|PUT|DELETE)\s+\/[A-Za-z0-9_\-./]+/gi, " ");
-  const labeled = stripped.match(
-    /(?:your\s+)?(?:api[\s_-]?key|api[\s_-]?token|access[\s_-]?token|auth[\s_-]?token|secret[\s_-]?key|bearer|token|key)\s*(?:is)?\s*[:=\n]+\s*["'`]?([A-Za-z0-9_\-.:]{12,240})["'`]?/i
-  );
-  if (labeled && !/^(https?|true|false|null|none|your|tap|copy|full|list)$/i.test(labeled[1])) {
-    return labeled[1];
-  }
-  const tokens = stripped.match(/\b[A-Za-z0-9_\-]{20,240}\b/g) || [];
-  const goodToken = tokens.find((t) => /[0-9]/.test(t) && /[a-zA-Z]/.test(t));
-  if (goodToken) return goodToken;
-  const hexToken = tokens.find((t) => /^[a-f0-9]{24,}$/i.test(t));
-  return hexToken || "";
-}
-function hostDisplayName(urlStr) {
-  try {
-    const u = new URL(urlStr);
-    const h = u.hostname.replace(/^(www|api)\./i, "").split(".")[0] || "Supplier";
-    return h.charAt(0).toUpperCase() + h.slice(1);
-  } catch {
-    return "Supplier";
-  }
-}
-function parseSupplierInput(raw, forwardName = "") {
-  const text = raw.trim();
-  if (!text) return null;
-  if (text.includes("|") && !text.includes("\n")) {
-    const parts = text.split("|").map((s) => s.trim());
-    if (parts.length >= 2 && parts[1].startsWith("http")) {
-      return {
-        name: parts[0] || forwardName || hostDisplayName(parts[1]),
-        baseUrl: parts[1],
-        apiKey: parts[2] || "",
-        authHeader: "AUTO"
-      };
-    }
-  }
-  const urls = extractUrls(text);
-  const nonSocialUrls = urls.filter((u) => {
-    try {
-      return !IGNORE_HOST_RE.test(new URL(u).hostname);
-    } catch {
-      return false;
-    }
-  });
-  const docsUrl = nonSocialUrls.find((u) => isDocsOrSocialUrl(u));
-  const apiUrl = nonSocialUrls.find((u) => !isDocsOrSocialUrl(u));
-  const relPath = extractProductsPathFromText(text);
-  const apiKey = extractApiKeyFromText(text, urls);
-  if (/^psk_/i.test(apiKey)) {
-    let baseUrl = "https://api.prodseller.com/v1/products";
-    if (apiUrl) {
-      try {
-        const u = new URL(apiUrl);
-        baseUrl = u.pathname && u.pathname !== "/" ? apiUrl : `${u.origin}/v1/products`;
-      } catch {
-      }
-    } else if (docsUrl && relPath) {
-      try {
-        baseUrl = `${new URL(docsUrl).origin}${relPath}`;
-      } catch {
-      }
-    }
-    return {
-      name: forwardName || "ProdSeller",
-      baseUrl,
-      apiKey,
-      authHeader: "X-API-Key",
-      docsUrl
-    };
-  }
-  if (/^tgb_/i.test(apiKey)) {
-    let baseUrl = "https://canboso.com/api/v2/telegram-buyer/products";
-    const refUrl = apiUrl || docsUrl;
-    if (refUrl) {
-      try {
-        const u = new URL(refUrl);
-        if (relPath) {
-          baseUrl = `${u.origin}${relPath}`;
-        } else if (apiUrl && u.pathname && u.pathname !== "/") {
-          baseUrl = apiUrl;
-        } else {
-          baseUrl = `${u.origin}/api/v2/telegram-buyer/products`;
-        }
-      } catch {
-      }
-    }
-    return {
-      name: forwardName || "Canboso",
-      baseUrl,
-      apiKey,
-      authHeader: "QUERY:key",
-      docsUrl
-    };
-  }
-  const primaryUrl = apiUrl || docsUrl;
-  if (primaryUrl) {
-    let finalUrl = primaryUrl;
-    let authHeader = "AUTO";
-    try {
-      const u = new URL(primaryUrl);
-      if (isDocsOrSocialUrl(primaryUrl)) {
-        finalUrl = relPath ? `${u.origin}${relPath}` : `${u.origin}/api/v1/products`;
-      } else if ((u.pathname === "/" || !u.pathname) && relPath) {
-        finalUrl = `${u.origin}${relPath}`;
-      }
-      if (u.hostname.includes("prodseller.com")) {
-        if (u.pathname === "/" || !u.pathname) finalUrl = `${u.origin}/v1/products`;
-        authHeader = "X-API-Key";
-      } else if (u.hostname.includes("canboso.com")) {
-        if (u.pathname === "/" || !u.pathname || isDocsOrSocialUrl(primaryUrl)) {
-          finalUrl = `${u.origin}/api/v2/telegram-buyer/products`;
-        }
-        authHeader = "QUERY:key";
-      }
-    } catch {
-    }
-    return {
-      name: forwardName || hostDisplayName(primaryUrl),
-      baseUrl: finalUrl,
-      apiKey,
-      authHeader,
-      docsUrl
-    };
-  }
-  return null;
-}
-async function aiParseSupplierMessage(env, rawText, forwardName) {
-  if (!env.AI) return null;
-  try {
-    const res = await env.AI.run("@cf/meta/llama-3.1-8b-instruct-fast", {
-      messages: [
-        {
-          role: "system",
-          content: 'Extract supplier API connection info from a forwarded Telegram message. Return ONLY valid JSON with keys: name, base_url, products_path, api_key, auth_hint (auth_hint one of: "AUTO", "X-API-Key", "Bearer", "QUERY:key", "QUERY:api_key", "POST_SMM"). Never put a /swagger or /docs URL as base_url if a real products endpoint path is listed; combine origin + products_path into base_url. If no URL is found, return {}.'
-        },
-        { role: "user", content: rawText.slice(0, 2e3) }
-      ],
-      max_tokens: 220
-    });
-    const out = (res?.response || "").trim();
-    const jsonMatch = out.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return null;
-    const obj = JSON.parse(jsonMatch[0]);
-    let baseUrl = (obj.base_url || "").trim();
-    const pPath = (obj.products_path || "").trim();
-    if (!baseUrl.startsWith("http")) return null;
-    if (pPath && pPath.startsWith("/") && isDocsOrSocialUrl(baseUrl)) {
-      baseUrl = `${new URL(baseUrl).origin}${pPath}`;
-    }
-    return {
-      name: forwardName || (obj.name || "").trim() || hostDisplayName(baseUrl),
-      baseUrl,
-      apiKey: (obj.api_key || "").trim(),
-      authHeader: (obj.auth_hint || "AUTO").trim()
-    };
-  } catch {
-    return null;
-  }
-}
-async function parseSupplierInputSmart(env, msg) {
-  const fullText = extractAllTextWithLinks(msg);
-  const forwardName = extractForwardName(msg);
-  const direct = parseSupplierInput(fullText, forwardName);
-  if (direct && direct.baseUrl) return direct;
-  return await aiParseSupplierMessage(env, fullText, forwardName);
-}
-async function discoverFromSwagger(origin, docsUrl) {
-  const specCandidates = [];
-  if (docsUrl) {
-    const trimmed = docsUrl.replace(/\/+$/, "");
-    specCandidates.push(
-      `${trimmed}/swagger-ui-init.js`,
-      `${trimmed}-json`,
-      `${trimmed}.json`
-    );
-  }
-  specCandidates.push(
-    `${origin}/api/swagger/swagger-ui-init.js`,
-    `${origin}/swagger.json`,
-    `${origin}/openapi.json`,
-    `${origin}/api/openapi.json`,
-    `${origin}/api/swagger.json`,
-    `${origin}/v3/api-docs`
-  );
-  for (const specUrl of [...new Set(specCandidates)].slice(0, 5)) {
-    try {
-      const res = await fetch(specUrl, {
-        headers: { Accept: "application/json, text/javascript, */*", "User-Agent": "TM-Tech-Bot/2.0" },
-        signal: AbortSignal.timeout(6e3)
-      });
-      if (!res.ok) continue;
-      const body = await res.text();
-      if (!body || body.length < 30) continue;
-      const pathMatches = [
-        ...body.matchAll(/"(\/[A-Za-z0-9_\-./]*(?:product|item|service|catalog|good|stock)[A-Za-z0-9_\-./]*)"\s*:\s*\{/gi)
-      ].map((m) => m[1]);
-      const chosen = pathMatches.find((p) => !p.includes("{")) || pathMatches[0];
-      if (!chosen) continue;
-      let authHeader;
-      const idx = body.indexOf(`"${chosen}"`);
-      const snippet = idx >= 0 ? body.slice(idx, idx + 900) : "";
-      const qParam = snippet.match(/"in"\s*:\s*"query"[\s\S]{0,120}"name"\s*:\s*"([^"]+)"/i);
-      const hParam = snippet.match(/"in"\s*:\s*"header"[\s\S]{0,120}"name"\s*:\s*"([^"]+)"/i);
-      if (qParam) authHeader = `QUERY:${qParam[1]}`;
-      else if (hParam) authHeader = hParam[1];
-      return { url: `${origin}${chosen}`, authHeader };
-    } catch {
-    }
-  }
-  return null;
-}
-function flattenItem(item) {
-  const flat = { ...item };
-  for (const [k, v] of Object.entries(item)) {
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      for (const [sk, sv] of Object.entries(v)) {
-        if (sv === null || typeof sv !== "object") {
-          flat[`${k}_${sk}`] = sv;
-        }
-      }
-    }
-  }
-  return flat;
-}
-function pickStr(obj, keys) {
-  for (const k of keys) {
-    const v = obj[k];
-    if (typeof v === "string" && v.trim()) return v.trim();
-    if (typeof v === "number") return String(v);
-  }
-  return "";
-}
-function pickNum(obj, keys, fallback) {
-  for (const k of keys) {
-    const v = obj[k];
-    if (typeof v === "number" && Number.isFinite(v)) return v;
-    if (typeof v === "string") {
-      const n = Number(v.replace(/[^0-9.-]/g, ""));
-      if (Number.isFinite(n)) return n;
-    }
-  }
-  return fallback;
-}
-function extractItems(payload) {
-  if (Array.isArray(payload)) {
-    return payload.filter((x) => Boolean(x && typeof x === "object"));
-  }
-  if (payload && typeof payload === "object") {
-    const obj = payload;
-    if (Array.isArray(obj.categories)) {
-      const merged = [];
-      for (const cat of obj.categories) {
-        if (cat && typeof cat === "object") {
-          const cObj = cat;
-          const catName = pickStr(cObj, ["name", "title", "category"]);
-          const nested = extractItems(cObj.products || cObj.items || cObj.services || cObj.list);
-          for (const item of nested) {
-            merged.push({ ...item, _parent_category: catName });
-          }
-        }
-      }
-      if (merged.length) return merged;
-    }
-    for (const k of ["products", "data", "items", "services", "results", "result", "list", "catalog", "goods"]) {
-      const v = obj[k];
-      if (Array.isArray(v)) {
-        return v.filter((x) => Boolean(x && typeof x === "object"));
-      }
-      if (v && typeof v === "object") {
-        const nested = extractItems(v);
-        if (nested.length) return nested;
-      }
-    }
-  }
-  return [];
-}
-function detectRootCurrency(payload) {
-  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
-    const o = payload;
-    return pickStr(o, ["walletCurrency", "currency", "currency_code"]).toUpperCase();
-  }
-  return "";
-}
-function convertToUsdOrMmk(rawPrice, currency, fxRate, profitMmk) {
-  const cur = currency.toUpperCase();
-  if (cur === "MMK" || cur === "KYAT" || cur === "KS") {
-    const costMmk2 = Math.round(rawPrice);
-    const sellPrice = Math.max(1e3, Math.ceil((costMmk2 + profitMmk) / 1e3) * 1e3);
-    return { costMmk: costMmk2, sellPrice, usdRef: null };
-  }
-  let usd = null;
-  if (cur === "USD" || cur === "USDT" || cur === "$") {
-    usd = rawPrice;
-  } else if (cur === "VND") {
-    usd = Number((rawPrice / 25500).toFixed(4));
-  } else if (cur === "RUB") {
-    usd = Number((rawPrice / 95).toFixed(4));
-  } else if (cur === "THB") {
-    usd = Number((rawPrice / 34).toFixed(4));
-  } else if (rawPrice > 0 && rawPrice < 500) {
-    usd = rawPrice;
-  }
-  if (usd !== null) {
-    return {
-      costMmk: Math.round(usd * fxRate),
-      sellPrice: calcMmkPrice(usd, fxRate, profitMmk),
-      usdRef: usd
-    };
-  }
-  const costMmk = Math.round(rawPrice);
-  return {
-    costMmk,
-    sellPrice: Math.max(1e3, Math.ceil((costMmk + profitMmk) / 1e3) * 1e3),
-    usdRef: null
-  };
-}
-function buildAuthAttempts(baseUrl, apiKey, authHint) {
-  const baseHeaders = {
-    Accept: "application/json",
-    "User-Agent": "TM-Tech-Bot/2.0"
-  };
-  if (!apiKey) {
-    return [{ url: baseUrl, headers: baseHeaders, authTag: "NONE" }];
-  }
-  const sep = baseUrl.includes("?") ? "&" : "?";
-  const all = [];
-  const pushUnique = (att) => {
-    if (!all.some((x) => x.authTag === att.authTag)) all.push(att);
-  };
-  if (authHint.startsWith("QUERY:")) {
-    const qk = authHint.slice(6) || "key";
-    pushUnique({
-      url: `${baseUrl}${sep}${qk}=${encodeURIComponent(apiKey)}`,
-      headers: baseHeaders,
-      authTag: `QUERY:${qk}`
-    });
-  } else if (authHint === "Bearer") {
-    pushUnique({
-      url: baseUrl,
-      headers: { ...baseHeaders, Authorization: `Bearer ${apiKey}` },
-      authTag: "Bearer"
-    });
-  } else if (authHint === "POST_SMM") {
-    pushUnique({
-      url: baseUrl,
-      method: "POST",
-      headers: { ...baseHeaders, "Content-Type": "application/x-www-form-urlencoded" },
-      body: `key=${encodeURIComponent(apiKey)}&action=services`,
-      authTag: "POST_SMM"
-    });
-  } else if (authHint && authHint !== "AUTO" && authHint !== "NONE") {
-    pushUnique({
-      url: baseUrl,
-      headers: { ...baseHeaders, [authHint]: apiKey },
-      authTag: authHint
-    });
-  }
-  pushUnique({ url: baseUrl, headers: { ...baseHeaders, "X-API-Key": apiKey }, authTag: "X-API-Key" });
-  pushUnique({
-    url: baseUrl,
-    headers: { ...baseHeaders, Authorization: `Bearer ${apiKey}` },
-    authTag: "Bearer"
-  });
-  pushUnique({
-    url: `${baseUrl}${sep}key=${encodeURIComponent(apiKey)}`,
-    headers: baseHeaders,
-    authTag: "QUERY:key"
-  });
-  pushUnique({
-    url: `${baseUrl}${sep}api_key=${encodeURIComponent(apiKey)}`,
-    headers: baseHeaders,
-    authTag: "QUERY:api_key"
-  });
-  pushUnique({
-    url: `${baseUrl}${sep}token=${encodeURIComponent(apiKey)}`,
-    headers: baseHeaders,
-    authTag: "QUERY:token"
-  });
-  pushUnique({
-    url: baseUrl,
-    method: "POST",
-    headers: { ...baseHeaders, "Content-Type": "application/x-www-form-urlencoded" },
-    body: `key=${encodeURIComponent(apiKey)}&action=services`,
-    authTag: "POST_SMM"
-  });
-  return all;
-}
-async function tryFetchJsonFromUrl(baseUrl, apiKey, authHint, budget, maxAttempts = 4) {
-  const attempts = buildAuthAttempts(baseUrl, apiKey, authHint).slice(0, maxAttempts);
-  let lastErr = "fetch_failed";
-  for (const att of attempts) {
-    if (budget.left <= 0) {
-      return { ok: false, error: lastErr || "request_limit_reached" };
-    }
-    budget.left--;
-    try {
-      const res = await fetch(att.url, {
-        method: att.method || "GET",
-        headers: att.headers,
-        body: att.body,
-        signal: AbortSignal.timeout(8e3)
-      });
-      const ct = (res.headers.get("content-type") || "").toLowerCase();
-      const rawBody = await res.text();
-      const trimmed = rawBody.trim();
-      if (!res.ok) {
-        let apiMsg = "";
-        if (trimmed.startsWith("{")) {
-          try {
-            const errObj = JSON.parse(trimmed);
-            apiMsg = String(errObj.message || errObj.error || "");
-          } catch {
-          }
-        }
-        lastErr = apiMsg ? `HTTP ${res.status}: ${apiMsg}` : `HTTP ${res.status}`;
-        continue;
-      }
-      if (ct.includes("text/html") || trimmed.startsWith("<")) {
-        lastErr = "HTML page (not JSON API)";
-        break;
-      }
-      const parsed = JSON.parse(trimmed);
-      const items = extractItems(parsed);
-      if (items.length > 0) {
-        return { ok: true, data: parsed, resolvedAuth: att.authTag };
-      }
-      if (parsed && typeof parsed === "object" && (parsed.success === true || Array.isArray(parsed.products) || Array.isArray(parsed.data))) {
-        return { ok: true, data: parsed, resolvedAuth: att.authTag };
-      }
-      lastErr = parsed && typeof parsed === "object" && String(parsed.message || parsed.error || "") || "JSON \u1011\u1032 Product \u1019\u1010\u103D\u1031\u1037\u1015\u102B";
-    } catch (err) {
-      lastErr = err instanceof Error ? err.message : "network_error";
-    }
-  }
-  return { ok: false, error: String(lastErr) };
-}
-async function fetchSupplierJson(source, docsUrl) {
-  const budget = { left: 14 };
-  const urlsToTry = [];
-  const addUrl = (u) => {
-    if (u && !urlsToTry.includes(u)) urlsToTry.push(u);
-  };
-  let origin = "";
-  try {
-    origin = new URL(source.base_url).origin;
-  } catch {
-  }
-  if (!isDocsOrSocialUrl(source.base_url)) {
-    addUrl(source.base_url);
-  }
-  if (source.base_url.includes("api.prodseller.com")) {
-    addUrl("https://prodseller.com/v1/products");
-  } else if (source.base_url.includes("prodseller.com")) {
-    addUrl("https://api.prodseller.com/v1/products");
-  } else if (source.base_url.includes("canboso.com") || /^tgb_/i.test(source.api_key)) {
-    addUrl(`${origin || "https://canboso.com"}/api/v2/telegram-buyer/products`);
-  }
-  const authHint = source.auth_header || "AUTO";
-  let lastErr = "fetch_failed";
-  for (const u of urlsToTry) {
-    const r = await tryFetchJsonFromUrl(u, source.api_key, authHint, budget, 4);
-    if (r.ok) return { ok: true, data: r.data, resolvedUrl: u, resolvedAuth: r.resolvedAuth };
-    lastErr = r.error || lastErr;
-  }
-  if (origin && budget.left >= 4) {
-    budget.left -= 2;
-    const discovered = await discoverFromSwagger(
-      origin,
-      docsUrl || (isDocsOrSocialUrl(source.base_url) ? source.base_url : void 0)
-    );
-    if (discovered && !urlsToTry.includes(discovered.url)) {
-      const r = await tryFetchJsonFromUrl(
-        discovered.url,
-        source.api_key,
-        discovered.authHeader || authHint,
-        budget,
-        2
-      );
-      if (r.ok) {
-        return {
-          ok: true,
-          data: r.data,
-          resolvedUrl: discovered.url,
-          resolvedAuth: r.resolvedAuth
-        };
-      }
-      lastErr = r.error || lastErr;
-    }
-    const commonPaths = [
-      "/v1/products",
-      "/api/v1/products",
-      "/api/v2/products",
-      "/api/products",
-      "/api/v2/telegram-buyer/products"
-    ];
-    for (const p of commonPaths) {
-      if (budget.left <= 0) break;
-      const cand = `${origin}${p}`;
-      if (urlsToTry.includes(cand)) continue;
-      const r = await tryFetchJsonFromUrl(cand, source.api_key, authHint, budget, 2);
-      if (r.ok) return { ok: true, data: r.data, resolvedUrl: cand, resolvedAuth: r.resolvedAuth };
-      lastErr = r.error || lastErr;
-    }
-  }
-  return { ok: false, error: `${lastErr} (${urlsToTry[0] || source.base_url})` };
-}
-async function syncSupplierSource(env, source, docsUrl) {
-  const fetched = await fetchSupplierJson(source, docsUrl);
-  if (!fetched.ok) {
-    return { ok: false, total: 0, created: 0, updated: 0, skipped: 0, error: fetched.error };
-  }
-  const rootCurrency = detectRootCurrency(fetched.data);
-  const items = extractItems(fetched.data).map(flattenItem);
-  if (!items.length) {
-    return { ok: false, total: 0, created: 0, updated: 0, skipped: 0, error: "API \u1001\u103B\u102D\u1010\u103A\u1019\u102D\u1015\u1031\u1019\u101A\u1037\u103A Product 0 \u1001\u102F\u1015\u1032 \u101B\u103E\u102D\u1014\u1031\u1015\u102B\u1010\u101A\u103A" };
-  }
-  const existing = await env.DB.prepare("SELECT * FROM bot_products WHERE source_id = ?").bind(source.id).all();
-  const existingMap = /* @__PURE__ */ new Map();
-  for (const row of existing.results) {
-    if (row.external_id) existingMap.set(row.external_id, row);
-  }
-  const now = nowSec();
-  let created = 0;
-  let updated = 0;
-  let skipped = 0;
-  const stmts = [];
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i];
-    const extId = pickStr(it, ["productId", "id", "product_id", "service", "sku", "code", "slug"]) || `item_${i + 1}`;
-    const name = pickStr(it, ["name", "title", "productName", "product_name", "service_name", "label"]);
-    if (!name) continue;
-    const rawPrice = pickNum(
-      it,
-      ["price_amount", "price", "unitPrice", "price_usd", "priceUsd", "rate", "amount", "cost", "unit_price"],
-      0
-    );
-    const itemCurrency = pickStr(it, ["price_currency", "currency", "currency_code"]) || rootCurrency;
-    const { costMmk, sellPrice, usdRef } = convertToUsdOrMmk(
-      rawPrice,
-      itemCurrency,
-      source.fx_rate,
-      source.profit_mmk
-    );
-    const stock = Math.max(
-      0,
-      Math.floor(
-        pickNum(
-          it,
-          ["availability_available", "availableStock", "stockCount", "stock", "qty", "quantity", "available", "in_stock", "inStock"],
-          99
-        )
-      )
-    );
-    const rawCat = pickStr(it, ["_parent_category", "category_name", "category", "productType", "group", "brand", "type"]);
-    const category = detectBrandCategory(name, rawCat);
-    const warranty = pickStr(it, ["warranty", "warranty_hold", "warrantyHold", "guarantee", "duration", "validity"]) || "24H Warranty";
-    const description = pickStr(it, ["description", "desc", "details", "short_description", "info"]);
-    const usageGuide = pickStr(it, ["usage_guide", "instructions", "guide", "how_to_use", "note", "tutorial"]);
-    const prev = existingMap.get(extId);
-    if (!prev) {
-      stmts.push(
-        env.DB.prepare(
-          `INSERT INTO bot_products
-            (source_id, external_id, category, name, price, cost_mmk, source_price_usd, stock, warranty, description, usage_guide, delivery_type, active, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dropship', 1, ?, ?)`
-        ).bind(
-          source.id,
-          extId,
-          category,
-          name,
-          sellPrice,
-          costMmk,
-          usdRef,
-          stock,
-          warranty,
-          description,
-          usageGuide,
-          now,
-          now
-        )
-      );
-      created++;
-    } else {
-      const changed = prev.name !== name || prev.category !== category || prev.price !== sellPrice || prev.cost_mmk !== costMmk || prev.stock !== stock || prev.warranty !== warranty || prev.description !== description || prev.usage_guide !== usageGuide;
-      if (!changed) {
-        skipped++;
-        continue;
-      }
-      stmts.push(
-        env.DB.prepare(
-          `UPDATE bot_products
-           SET category = ?, name = ?, price = ?, cost_mmk = ?, source_price_usd = ?, stock = ?, warranty = ?, description = ?, usage_guide = ?, updated_at = ?
-           WHERE id = ?`
-        ).bind(
-          category,
-          name,
-          sellPrice,
-          costMmk,
-          usdRef,
-          stock,
-          warranty,
-          description,
-          usageGuide,
-          now,
-          prev.id
-        )
-      );
-      updated++;
-    }
-  }
-  for (let i = 0; i < stmts.length; i += 50) {
-    await env.DB.batch(stmts.slice(i, i + 50));
-  }
-  await env.DB.prepare(
-    "UPDATE bot_sources SET last_synced_at = ?, base_url = ?, auth_header = ? WHERE id = ?"
-  ).bind(now, fetched.resolvedUrl || source.base_url, fetched.resolvedAuth || source.auth_header, source.id).run();
-  return { ok: true, total: items.length, created, updated, skipped };
-}
-async function repriceAllByFx(env, fxRate, profitMmk) {
-  const rows = await env.DB.prepare(
-    "SELECT id, source_price_usd FROM bot_products WHERE source_price_usd IS NOT NULL AND source_price_usd > 0"
-  ).all();
-  const now = nowSec();
-  let count = 0;
-  for (const r of rows.results) {
-    const costMmk = Math.round(r.source_price_usd * fxRate);
-    const price = calcMmkPrice(r.source_price_usd, fxRate, profitMmk);
-    await env.DB.prepare(
-      "UPDATE bot_products SET price = ?, cost_mmk = ?, updated_at = ? WHERE id = ?"
-    ).bind(price, costMmk, now, r.id).run();
-    count++;
-  }
-  await env.DB.prepare("UPDATE bot_sources SET fx_rate = ?, profit_mmk = ?").bind(fxRate, profitMmk).run();
-  return count;
-}
-
 // src/admin.ts
 async function showAdminHome(env, chatId, editMsgId) {
   const [pendingOrders, pendingTopups] = await Promise.all([
@@ -2249,14 +2367,18 @@ Total: ${res.total} \xB7 New: ${res.created} \xB7 Updated: ${res.updated} \xB7 S
     return true;
   }
   if (data === "adm:fx") {
+    const fx = Number(settings.fx_rate || 5400);
+    const prof = Number(settings.profit_mmk || 1e4);
     await setUserState(env, admin.telegram_id, { action: "admin_set_fx" });
     await sendMessage(
       env,
       admin.telegram_id,
-      `<b>FX Rate & Profit</b>
-Current: FX <b>${escHtml(settings.fx_rate || "4500")}</b> \xB7 Profit <b>${escHtml(settings.profit_mmk || "5000")} MMK</b>
+      `<b>USDT Exchange Rate & Profit</b>
+Current: 1 USDT = <b>${fx.toLocaleString("en-US")} MMK</b> \xB7 Profit: <b>${prof.toLocaleString("en-US")} MMK</b>
+Example: $1 = <b>${fmtMmk(calcMmkPrice(1, fx, prof))}</b>
 
-\u1021\u101E\u1005\u103A\u1015\u103C\u1031\u102C\u1004\u103A\u1038\u101B\u1014\u103A \u101B\u102D\u102F\u1000\u103A\u1015\u102D\u102F\u1037\u1015\u102B (\u1025\u1015\u1019\u102C: <code>4500 5000</code>):`,
+\u2022 Rate + Profit \u1042 \u1001\u102F\u101C\u102F\u1036\u1038\u1015\u103C\u1031\u102C\u1004\u103A\u1038\u101B\u1014\u103A: <code>5400 10000</code>
+\u2022 USDT Rate \u1015\u1032\u1015\u103C\u1031\u102C\u1004\u103A\u1038\u101B\u1014\u103A: <code>5400</code>`,
       { inline_keyboard: [[{ text: "Cancel", callback_data: "adm:home", style: "danger" }]] }
     );
     return true;
@@ -2506,11 +2628,12 @@ Reason: ${escHtml(text || "Rejected")}`
     return true;
   }
   if (state.action === "admin_set_fx") {
-    const nums = text.split(/\s+/).map((x) => Number(x.replace(/[^0-9]/g, "")));
+    const settings = await getSettings(env);
+    const nums = text.trim().split(/\s+/).map((x) => Number(x.replace(/[^0-9]/g, "")));
     const fx = nums[0] || 0;
-    const prof = nums[1] ?? 5e3;
+    const prof = nums.length >= 2 && Number.isFinite(nums[1]) ? nums[1] : Number(settings.profit_mmk || 1e4);
     if (fx < 1e3) {
-      await sendMessage(env, admin.telegram_id, "\u1025\u1015\u1019\u102C: <code>4500 5000</code>");
+      await sendMessage(env, admin.telegram_id, "\u1025\u1015\u1019\u102C: <code>5400 10000</code> \u101E\u102D\u102F\u1037\u1019\u101F\u102F\u1010\u103A <code>5400</code>");
       return true;
     }
     await Promise.all([
@@ -2523,9 +2646,11 @@ Reason: ${escHtml(text || "Rejected")}`
     await sendMessage(
       env,
       admin.telegram_id,
-      `FX: <b>${fx}</b> \xB7 Profit: <b>${prof} MMK</b>
+      `<b>Updated!</b>
+1 USDT = <b>${fx.toLocaleString("en-US")} MMK</b> \xB7 Profit: <b>${prof.toLocaleString("en-US")} MMK</b>
+Example: $1 = <b>${fmtMmk(calcMmkPrice(1, fx, prof))}</b>
 Repriced <b>${updated}</b> products.`,
-      { inline_keyboard: [[{ text: "Admin Panel", callback_data: "adm:home" }]] }
+      { inline_keyboard: [[{ text: "Admin Panel", callback_data: "adm:home", style: "primary" }]] }
     );
     return true;
   }
@@ -2600,8 +2725,8 @@ async function connectSupplierFromMessage(env, adminId, msg, clearState = false)
     return false;
   }
   const settings = await getSettings(env);
-  const fx = Number(settings.fx_rate || 4500);
-  const prof = Number(settings.profit_mmk || 5e3);
+  const fx = Number(settings.fx_rate || 5400);
+  const prof = Number(settings.profit_mmk || 1e4);
   let sid = 0;
   if (parsed.apiKey) {
     const existing = await env.DB.prepare("SELECT id FROM bot_sources WHERE api_key = ? LIMIT 1").bind(parsed.apiKey).first();
@@ -2762,7 +2887,7 @@ var index_default = {
     return new Response("TM-Tech Bot Active", { status: 200 });
   },
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(runCleanupCron(env));
+    ctx.waitUntil(Promise.all([runCleanupCron(env), syncAllActiveSuppliers(env)]));
   }
 };
 export {
