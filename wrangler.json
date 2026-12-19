@@ -2,6 +2,9 @@
   "name": "tmtech-bot",
   "main": "worker.js",
   "compatibility_date": "2026-11-01",
+  "placement": {
+    "mode": "smart"
+  },
   "observability": {
     "enabled": true
   },
@@ -26,7 +29,9 @@
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["StockLocker"]
+      "new_sqlite_classes": [
+        "StockLocker"
+      ]
     }
   ],
   "workflows": [
@@ -37,6 +42,8 @@
     }
   ],
   "triggers": {
-    "crons": ["*/15 * * * *"]
+    "crons": [
+      "*/15 * * * *"
+    ]
   }
 }
